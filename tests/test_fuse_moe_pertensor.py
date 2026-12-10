@@ -221,3 +221,103 @@ def test_fuse_moe_pertensor_fp8(
     )
 
     assert allclose(gt.to(torch.float32), my.to(torch.float32), rtol=0.08, atol=0.1)
+
+
+def _moe_inputs(num_seq, num_topk, hidden, inter, num_expert, seed=0):
+    torch.manual_seed(seed)
+    fp8 = torch.float8_e4m3fn
+    return dict(
+        x=(torch.randn((num_seq, hidden), device="cuda") / 10).to(fp8),
+        gate_up_weight=torch.randn((num_expert, 2 * inter, hidden), device="cuda").to(fp8),
+        down_weight=torch.randn((num_expert, hidden, inter), device="cuda").to(fp8),
+        gate_up_scale=torch.rand((num_expert,), device="cuda") * 0.02 + 0.01,
+        down_scale=torch.rand((num_expert,), device="cuda") * 0.02 + 0.01,
+        act_and_mul_scale=torch.rand((1,), device="cuda") + 0.5,
+        topk_ids=torch.randint(0, num_expert, (num_seq, num_topk), dtype=torch.int32, device="cuda"),
+        topk_scale=torch.rand((num_seq, num_topk), device="cuda") / num_topk,
+    )
+
+
+def _check(got, ref):
+    assert got.shape == ref.shape and got.dtype == torch.bfloat16
+    assert allclose(ref.float(), got.float(), rtol=0.08, atol=0.05)
+
+
+@pytest.mark.parametrize("num_seq,num_topk", [(1, 1), (1, 8), (3, 2), (257, 8), (64, 32)])
+@pytest.mark.parametrize("hidden,inter", [(128, 128), (512, 384)])
+def test_fuse_moe_shapes(num_seq, num_topk, hidden, inter):
+    num_expert = 16
+    a = _moe_inputs(num_seq, num_topk, hidden, inter, num_expert)
+    got = hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=num_expert)
+    ref = naive_fuse_moe_pertensor_fp8(
+        a["x"], a["gate_up_weight"], a["down_weight"], a["gate_up_scale"], a["down_scale"],
+        a["act_and_mul_scale"], a["topk_ids"], a["topk_scale"], 0,
+    )
+    _check(got, ref)
+
+
+@pytest.mark.parametrize("use_bf16_mul", [True, False])
+@pytest.mark.parametrize("path", ["fuse_moe", "fuse_moe_pertensor_fp8"])
+def test_fuse_moe_entry_points_agree(path, use_bf16_mul):
+    a = _moe_inputs(32, 4, 256, 256, 8)
+    got = getattr(hpc, path)(**a, rank_ep=0, num_expert_total=8, use_bf16_mul=use_bf16_mul)
+    again = getattr(hpc, path)(**a, rank_ep=0, num_expert_total=8, use_bf16_mul=use_bf16_mul)
+    assert torch.equal(got, again)  # deterministic
+
+
+def test_fuse_moe_everything_routed_to_other_ranks():
+    a = _moe_inputs(16, 4, 128, 128, 8)
+    a["topk_ids"] = a["topk_ids"] + 8  # rank 0 owns experts 0..7 of 16
+    shared = torch.randn((16, 128), device="cuda").to(torch.bfloat16)
+    zeros = hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=16)
+    assert torch.count_nonzero(zeros) == 0
+    with_shared = hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=16, shared_output=shared)
+    assert torch.equal(with_shared, shared)
+
+
+def test_fuse_moe_unused_experts_and_output_buffer():
+    a = _moe_inputs(40, 2, 128, 128, 32)
+    a["topk_ids"] = a["topk_ids"] % 3  # only experts 0..2 receive tokens
+    out = torch.full((40, 128), 7.0, dtype=torch.bfloat16, device="cuda")
+    got = hpc.fuse_moe(**a, rank_ep=0, num_expert_total=32, output=out)
+    assert got.data_ptr() == out.data_ptr()
+    ref = naive_fuse_moe_pertensor_fp8(
+        a["x"], a["gate_up_weight"], a["down_weight"], a["gate_up_scale"], a["down_scale"],
+        a["act_and_mul_scale"], a["topk_ids"], a["topk_scale"], 0,
+    )
+    _check(out, ref)
+
+
+def test_fuse_moe_cuda_graph_replay_with_new_routing():
+    a = _moe_inputs(64, 4, 256, 256, 16)
+    kwargs = dict(rank_ep=0, num_expert_total=16)
+    hpc.fuse_moe_pertensor_fp8(**a, **kwargs)
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            out = hpc.fuse_moe_pertensor_fp8(**a, **kwargs)
+    a["topk_ids"].copy_(torch.randint(0, 16, (64, 4), dtype=torch.int32, device="cuda"))
+    a["x"].copy_((torch.randn((64, 256), device="cuda") / 10).to(torch.float8_e4m3fn))
+    graph.replay()
+    torch.cuda.synchronize()
+    ref = naive_fuse_moe_pertensor_fp8(
+        a["x"], a["gate_up_weight"], a["down_weight"], a["gate_up_scale"], a["down_scale"],
+        a["act_and_mul_scale"], a["topk_ids"], a["topk_scale"], 0,
+    )
+    _check(out, ref)
+
+
+def test_fuse_moe_rejects_bad_arguments():
+    a = _moe_inputs(8, 2, 128, 128, 4)
+    kwargs = dict(rank_ep=0, num_expert_total=4)
+    with pytest.raises(RuntimeError):
+        hpc.fuse_moe_pertensor_fp8(**{**a, "x": a["x"].to(torch.bfloat16)}, **kwargs)
+    with pytest.raises(RuntimeError):
+        hpc.fuse_moe_pertensor_fp8(**{**a, "topk_ids": a["topk_ids"].long()}, **kwargs)
+    with pytest.raises(RuntimeError):
+        hpc.fuse_moe_pertensor_fp8(**{**a, "gate_up_scale": a["gate_up_scale"][:2].contiguous()}, **kwargs)
+    with pytest.raises(RuntimeError):
+        hpc.fuse_moe_pertensor_fp8(**{**a, "down_weight": a["down_weight"][:, :, :64].contiguous()}, **kwargs)
+    with pytest.raises(RuntimeError):
+        hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=0)

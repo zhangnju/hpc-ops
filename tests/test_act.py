@@ -172,3 +172,84 @@ def test_masked_act_mul_and_blockwise_quant(
         atol=0.15,
         rtol=0.0125,
     )
+
+
+@pytest.mark.parametrize("use_bf16_mul", [True, False])
+@pytest.mark.parametrize("rows,inter", [(1, 64), (5, 130), (33, 1000), (300, 4608)])
+def test_act_mul_and_quant_shapes_and_modes(rows, inter, use_bf16_mul):
+    torch.manual_seed(rows)
+    gate_up = torch.randn((rows, 2 * inter), dtype=torch.bfloat16, device="cuda") * 3
+    scale = torch.tensor([0.75], dtype=torch.float32, device="cuda")
+    out = hpc.act_mul_and_quant(gate_up, scale, use_bf16_mul)
+
+    gate, up = torch.chunk(gate_up.float(), 2, dim=1)
+    silu = gate / (1 + (-gate).exp())
+    if use_bf16_mul:
+        m = (silu.to(torch.bfloat16) * up.to(torch.bfloat16)).float()
+    else:
+        m = silu * up
+    ref = (m * scale).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert out.shape == (rows, inter) and out.dtype == torch.float8_e4m3fn
+    assert allclose(ref.float(), out.float(), atol=0.1, rtol=0.07)
+
+
+def test_act_mul_and_quant_saturates_instead_of_nan():
+    gate_up = torch.full((4, 64), 30.0, dtype=torch.bfloat16, device="cuda")
+    out = hpc.act_mul_and_quant(gate_up, torch.tensor([1000.0], device="cuda"), True)
+    assert torch.isfinite(out.float()).all() and float(out.float().max()) == 448.0
+
+
+def test_act_mul_and_quant_rejects_bad_arguments():
+    gate_up = torch.randn((4, 64), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(RuntimeError):
+        hpc.act_mul_and_quant(gate_up.float(), torch.ones(1, device="cuda"), True)
+    with pytest.raises(RuntimeError):
+        hpc.act_mul_and_quant(gate_up, torch.ones(2, device="cuda"), True)
+    with pytest.raises(RuntimeError):
+        hpc.act_mul_and_quant(gate_up[:, :63].contiguous(), torch.ones(1, device="cuda"), True)
+
+
+def test_masked_act_leaves_invalid_rows_untouched():
+    experts, capacity, inter = 4, 16, 256
+    gate_up = torch.randn((experts * capacity, 2 * inter), dtype=torch.bfloat16, device="cuda")
+    counts = torch.tensor([0, 3, 16, 9], dtype=torch.int32, device="cuda")
+    sentinel = torch.full((experts * capacity, inter), 1.0, device="cuda").to(torch.float8_e4m3fn)
+    out = sentinel.clone()
+    hpc.masked_act_mul_and_quant(gate_up, torch.ones(1, device="cuda"), counts, output=out)
+    row = torch.arange(experts * capacity, device="cuda")
+    invalid = (row % capacity) >= counts[row // capacity]
+    assert torch.equal(out.view(torch.uint8)[invalid], sentinel.view(torch.uint8)[invalid])
+    assert not torch.equal(out.view(torch.uint8)[~invalid], sentinel.view(torch.uint8)[~invalid])
+
+
+@pytest.mark.parametrize("inter", [128, 384, 2048])
+def test_masked_blockwise_scales_and_roundtrip(inter):
+    experts, capacity = 3, 20
+    gate_up = torch.randn((experts * capacity, 2 * inter), dtype=torch.bfloat16, device="cuda") * 2
+    counts = torch.tensor([20, 0, 7], dtype=torch.int32, device="cuda")
+    out, scale = hpc.masked_act_mul_and_blockwise_quant(gate_up, counts)
+    assert out.shape == (experts * capacity, inter) and scale.shape == (experts * capacity, inter // 128)
+    gate, up = torch.chunk(gate_up.float(), 2, dim=1)
+    full = gate / (1 + (-gate).exp()) * up
+    row = torch.arange(experts * capacity, device="cuda")
+    valid = (row % capacity) < counts[row // capacity]
+    ref_scale = full.abs().reshape(full.shape[0], -1, 128).amax(-1) / 448
+    assert allclose(ref_scale[valid], scale[valid], atol=1e-6, rtol=1e-3)
+    deq = out.float().reshape(full.shape[0], -1, 128) * scale.unsqueeze(-1)
+    assert allclose(full.reshape(full.shape[0], -1, 128)[valid], deq[valid], atol=0.1, rtol=0.1)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1,), (7, 33), (64, 1000)])
+def test_scaled_fp8_quant(dtype, shape):
+    x = (torch.randn(shape, device="cuda") * 5).to(dtype)
+    scale = torch.tensor([0.5], dtype=torch.float32, device="cuda")
+    out, returned_scale = hpc.scaled_fp8_quant(x, scale)
+    assert returned_scale.data_ptr() == scale.data_ptr()
+    ref = (x.float() / 0.5).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert out.shape == x.shape and out.dtype == torch.float8_e4m3fn
+    assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
+    huge = torch.full((8,), 1e6, device="cuda").to(dtype) if dtype != torch.float16 else torch.full((8,), 6e4, dtype=dtype, device="cuda")
+    assert float(hpc.scaled_fp8_quant(huge, scale)[0].float().max()) == 448.0
+    with pytest.raises(RuntimeError):
+        hpc.scaled_fp8_quant(x, None)

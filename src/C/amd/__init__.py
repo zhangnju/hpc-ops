@@ -16,6 +16,7 @@ except importlib.metadata.PackageNotFoundError:
     FLAGTREE_VERSION = None
 
 from . import unsupported
+from .activation import entry as activation
 from .fuse_moe import entry as moe
 from .group_gemm import entry as group_gemm
 from .iHC import entry as ihc
@@ -33,7 +34,7 @@ _library = torch.library.Library("hpc", "FRAGMENT")
 
 
 def register():
-    for entry in (moe, group_gemm, ihc, rope, sampler, stem, topk, unsupported):
+    for entry in (activation, moe, group_gemm, ihc, rope, sampler, stem, topk, unsupported):
         entry.register(_library)
     _library.define("version() -> str")
     _library.impl("version", lambda: version, "CompositeExplicitAutograd")

@@ -2,10 +2,6 @@
 # Copyright 2026, The FlagOS Contributors.
 
 SCHEMAS = (
-    "act_mul_and_quant(Tensor input, Tensor scale, bool use_bf16_mul, Tensor? output) -> (Tensor)",
-    "masked_act_mul_and_quant(Tensor input, Tensor scale, Tensor num_per_expert, Tensor? output) -> (Tensor)",
-    "masked_act_mul_and_blockwise_quant(Tensor input, Tensor num_per_expert, Tensor? output, Tensor? output_scale) -> (Tensor output, Tensor output_scale)",
-    "scaled_fp8_quant(Tensor input, Tensor? scale, Tensor? output) -> (Tensor, Tensor)",
     "fuse_allreduce_rmsnorm_high_throughput(Tensor input, Tensor mc_input, Tensor in_residual, Tensor weight, Tensor signal, int rank, int world_size, int num_max_blocks, float rms_norm_eps, Tensor output, Tensor mc_output, Tensor out_residual) -> ()",
     "fuse_allreduce_rmsnorm_low_latency(Tensor input_x, Tensor multicast_x, Tensor data_buffer_ptrs, Tensor! multinode_x, Tensor buffer_flags, int world_size, int rank, bool rmsnorm_fusion, bool launch_with_pdl, bool use_two_shot, Tensor! output_x, Tensor! residual_out, Tensor residual_in, Tensor weight_gamma, float rms_norm_eps) -> ()",
     "attention_prefill_bf16(Tensor q, Tensor k, Tensor v, Tensor seqlens_q, Tensor cu_seqlens_q, int max_seqlens_q, Tensor? output) -> (Tensor)",
@@ -15,9 +11,6 @@ SCHEMAS = (
     "attention_decode_bf16(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, Tensor num_seq_kvcache, int mtp, bool new_kv_included, bool use_splitk, Tensor? task_map, Tensor? split_flag, Tensor? output) -> (Tensor)",
     "attention_decode_fp8(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, Tensor num_seq_kvcache, Tensor qscale, Tensor kscale, Tensor vscale, int mtp, bool new_kv_included, int quant_type, bool use_splitk, Tensor? task_map, Tensor? split_flag, Tensor? output) -> (Tensor)",
     "assign_attention_decode_task(Tensor num_seq_kvcache, int num_head_kv, int num_seq_q, bool new_kv_included, int min_process_len, Tensor? task_map) -> (Tensor)",
-    "count_and_gather(Tensor x, Tensor topk_ids, int num_expert, int rank_ep, int intermediate_size, int num_seq_per_group_avg) -> (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor)",
-    "fuse_moe(Tensor x, Tensor gate_up_weight, Tensor down_weight, Tensor gate_up_scale, Tensor down_scale, Tensor act_and_mul_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, bool use_bf16_mul, Tensor ? output) -> (Tensor)",
-    "fuse_moe_pertensor_fp8(Tensor x, Tensor gate_up_weight, Tensor down_weight, Tensor gate_up_scale, Tensor down_scale, Tensor act_and_mul_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, bool use_bf16_mul, Tensor ? output) -> (Tensor)",
     "fuse_moe_blockwise(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)",
     "fuse_moe_blockwise_fp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)",
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
@@ -33,14 +26,6 @@ SCHEMAS = (
 )
 
 DEFERRED = {
-    # TODO(amd): act_mul_and_quant: FP8 data path.
-    "act_mul_and_quant": "FP8 data path",
-    # TODO(amd): masked_act_mul_and_quant: FP8 data path.
-    "masked_act_mul_and_quant": "FP8 data path",
-    # TODO(amd): masked_act_mul_and_blockwise_quant: FP8 data path.
-    "masked_act_mul_and_blockwise_quant": "FP8 data path",
-    # TODO(amd): scaled_fp8_quant: FP8 data path.
-    "scaled_fp8_quant": "FP8 data path",
     # TODO(amd): fuse_allreduce_rmsnorm_high_throughput: communication kernel not yet implemented.
     "fuse_allreduce_rmsnorm_high_throughput": "communication kernel not yet implemented",
     # TODO(amd): fuse_allreduce_rmsnorm_low_latency: communication kernel not yet implemented.
@@ -59,12 +44,6 @@ DEFERRED = {
     "attention_decode_fp8": "FP8 data path",
     # TODO(amd): assign_attention_decode_task: kernel not yet ported to Triton.
     "assign_attention_decode_task": "kernel not yet ported to Triton",
-    # TODO(amd): count_and_gather: FP8 data path.
-    "count_and_gather": "FP8 data path",
-    # TODO(amd): fuse_moe: FP8 data path.
-    "fuse_moe": "FP8 data path",
-    # TODO(amd): fuse_moe_pertensor_fp8: FP8 data path.
-    "fuse_moe_pertensor_fp8": "FP8 data path",
     # TODO(amd): fuse_moe_blockwise: FP8 data path.
     "fuse_moe_blockwise": "FP8 data path",
     # TODO(amd): fuse_moe_mxfp8: MXFP8 data path.
