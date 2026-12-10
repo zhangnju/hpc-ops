@@ -22,6 +22,16 @@ def _store_pair(destination, first, second, offsets):
     tl.store(destination[:, None] + offsets[None, :] + 64, second)
 
 
+# FP8 stores multiply by the quantization multiplier and saturate; a plain cast would turn values
+# past the range into NaN.
+@triton.jit
+def _store_pair_fp8(destination, first, second, offsets, multiplier, limit):
+    first = tl.minimum(tl.maximum(first * multiplier, -limit), limit)
+    second = tl.minimum(tl.maximum(second * multiplier, -limit), limit)
+    tl.store(destination[:, None] + offsets[None, :], first.to(tl.float8e4nv))
+    tl.store(destination[:, None] + offsets[None, :] + 64, second.to(tl.float8e4nv))
+
+
 # Head groups reuse the token's request metadata and RoPE coefficients. The
 # programs after the token groups clear the unused tail of each last block.
 @triton.jit
@@ -38,6 +48,11 @@ def _rope_kernel(
     VCACHE,
     OUT_K,
     OUT_V,
+    Q_SCALE,
+    Q_SCALE_INV,
+    K_SCALE,
+    V_SCALE,
+    upper_max,
     ROWS: tl.constexpr,
     REQUESTS: tl.constexpr,
     Q_HEADS: tl.constexpr,
@@ -52,6 +67,9 @@ def _rope_kernel(
     POLICY: tl.constexpr,
     SEPARATE_K: tl.constexpr,
     SEPARATE_V: tl.constexpr,
+    QUANT: tl.constexpr,
+    IS_PREFILL: tl.constexpr,
+    SCALE_PAD: tl.constexpr,
 ):
     groups: tl.constexpr = (Q_HEADS + KV_HEADS) // HEAD_TILE
     program = tl.program_id(0)
@@ -68,8 +86,9 @@ def _rope_kernel(
             first = used * page_width + (tail % TAIL_SPLITS) * TAIL_TILE
             for start in range(first, BLOCK_SIZE * page_width, TAIL_SPLITS * TAIL_TILE):
                 idx = start + tl.arange(0, TAIL_TILE)
-                tl.store(KCACHE + physical * K_STRIDE + idx, 0, idx < BLOCK_SIZE * page_width)
-                tl.store(VCACHE + physical * V_STRIDE + idx, 0, idx < BLOCK_SIZE * page_width)
+                zero = tl.zeros((TAIL_TILE,), tl.float32)  # converts to the bf16 or fp8 cache type
+                tl.store(KCACHE + physical * K_STRIDE + idx, zero, idx < BLOCK_SIZE * page_width)
+                tl.store(VCACHE + physical * V_STRIDE + idx, zero, idx < BLOCK_SIZE * page_width)
     else:
         row = program // groups
         first_head = program % groups * HEAD_TILE
@@ -107,9 +126,25 @@ def _rope_kernel(
                     if POLICY == 1:
                         first, second = _norm_pair(first, second, weight, offsets)
                     if is_query:
-                        _store_pair(
-                            Q + (row.to(tl.int64) * Q_HEADS + heads) * 128, first, second, offsets
-                        )
+                        q_destination = Q + (row.to(tl.int64) * Q_HEADS + heads) * 128
+                        if QUANT == 0:
+                            _store_pair(q_destination, first, second, offsets)
+                        elif QUANT == 1:
+                            # dynamic: one scale per token and head from its absolute maximum
+                            peak = tl.max(tl.maximum(tl.abs(first), tl.abs(second)), 1)
+                            q_scale = peak / upper_max
+                            if IS_PREFILL:
+                                token = row - tl.load(QINDEX + request)
+                                scale_at = (request * Q_HEADS + heads).to(tl.int64) * SCALE_PAD + token
+                            else:
+                                scale_at = row.to(tl.int64) * Q_HEADS + heads
+                            tl.store(Q_SCALE + scale_at, q_scale)
+                            multiplier = tl.where(q_scale > 0, 1.0 / q_scale, 0.0)
+                            _store_pair_fp8(q_destination, first, second, offsets, multiplier[:, None], upper_max)
+                        else:
+                            _store_pair_fp8(
+                                q_destination, first, second, offsets, tl.load(Q_SCALE_INV), upper_max
+                            )
                     else:
                         kv_heads = heads - Q_HEADS
                         if not SEPARATE_K or not SEPARATE_V:
@@ -121,10 +156,14 @@ def _rope_kernel(
                             kv_offset = (position % BLOCK_SIZE * KV_HEADS + kv_heads) * 128
                         row_offset = (row.to(tl.int64) * KV_HEADS + kv_heads) * 128
                         if SEPARATE_K:
-                            _store_pair(OUT_K + row_offset, first, second, offsets)
+                            k_destination = OUT_K + row_offset
                         else:
-                            _store_pair(
-                                KCACHE + physical * K_STRIDE + kv_offset, first, second, offsets
+                            k_destination = KCACHE + physical * K_STRIDE + kv_offset
+                        if QUANT == 0:
+                            _store_pair(k_destination, first, second, offsets)
+                        else:
+                            _store_pair_fp8(
+                                k_destination, first, second, offsets, 1.0 / tl.load(K_SCALE), upper_max
                             )
                         vi = tl.arange(0, 128)
                         value = tl.load(
@@ -137,7 +176,12 @@ def _rope_kernel(
                             destination = OUT_V + row_offset
                         else:
                             destination = VCACHE + physical * V_STRIDE + kv_offset
-                        tl.store(destination[:, None] + vi[None, :], value)
+                        if QUANT == 0:
+                            tl.store(destination[:, None] + vi[None, :], value)
+                        else:
+                            v_quant = value.to(tl.float32) * (1.0 / tl.load(V_SCALE))
+                            v_quant = tl.minimum(tl.maximum(v_quant, -upper_max), upper_max)
+                            tl.store(destination[:, None] + vi[None, :], v_quant.to(tl.float8e4nv))
 
 
 def rope_norm_store_kv_async(
@@ -154,6 +198,14 @@ def rope_norm_store_kv_async(
     out_k,
     out_v,
     qk_norm_policy,
+    quant=0,
+    is_prefill=False,
+    q_scale=None,
+    q_scale_inv=None,
+    k_scale=None,
+    v_scale=None,
+    upper_max=448.0,
+    scale_pad=0,
 ):
     rows = qkv.shape[0]
     requests = num_seqlen_per_req.shape[0]
@@ -183,6 +235,11 @@ def rope_norm_store_kv_async(
                 vcache,
                 out_k,
                 out_v,
+                q_scale,
+                q_scale_inv,
+                k_scale,
+                v_scale,
+                upper_max,
                 rows,
                 requests,
                 q_heads,
@@ -197,6 +254,9 @@ def rope_norm_store_kv_async(
                 qk_norm_policy,
                 out_k is not None,
                 out_v is not None,
+                quant,
+                is_prefill,
+                scale_pad,
                 num_warps=1,
                 enable_fp_fusion=False,
             )
