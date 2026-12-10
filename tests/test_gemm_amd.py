@@ -18,6 +18,16 @@ def _split_weight(w, scale=1 / 256):
     return high, low, scale
 
 
+
+@pytest.fixture(autouse=True)
+def _exact_fp32_matmul():
+    # Another test module sets torch.backends.cuda.matmul.allow_tf32 at import, which would turn the
+    # fp32 reference matmul into TF32 (error ~0.4 here) and fail an exact result.
+    previous = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    yield
+    torch.backends.cuda.matmul.allow_tf32 = previous
+
 @pytest.mark.parametrize("m", [1, 3, 16, 17, 100, 129, 1000, 4097])
 @pytest.mark.parametrize("n,k", [(64, 256), (192, 4096), (1000, 640), (2048, 1000), (1, 128)])
 @pytest.mark.parametrize("fp32_out", [True, False])
