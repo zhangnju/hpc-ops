@@ -1033,3 +1033,23 @@ def test_cluster_cuda_graph_replay(m, n):
         graph.replay()
     torch.cuda.synchronize()
     _validate(logits, out, ke.cpu())
+
+
+@pytest.mark.parametrize("k", [512, 2048])
+@pytest.mark.parametrize("n", [8256, 32768, 131072])
+@pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 64, 256])
+def test_values_match_torch_topk_across_row_counts(m, n, k):
+    # Candidate gathering switches launch configs with the row count; every one must stay exact.
+    torch.manual_seed(m * 7 + n)
+    logits = torch.randn(m, n, dtype=torch.float32, device="cuda")
+    ke = torch.full((m,), n, dtype=torch.int32, device="cuda")
+    out = torch.full((m, k), -1, dtype=torch.int32, device="cuda")
+    num_valid = torch.tensor([m], dtype=torch.int32, device="cuda")
+    counter_bytes, workspace_bytes = hpc.topk_workspace_size(m, n)
+    counters = torch.zeros(counter_bytes, dtype=torch.uint8, device="cuda")
+    workspace = torch.zeros(workspace_bytes, dtype=torch.uint8, device="cuda")
+    hpc.topk(logits, ke, out, num_valid, k, counters=counters, workspace=workspace)
+    assert (out >= 0).all() and (out < n).all()
+    got = torch.gather(logits, 1, out.long()).sort(dim=1, descending=True).values
+    assert torch.equal(got, torch.topk(logits, k, dim=1).values)
+    assert all(row.unique().numel() == k for row in out)  # no index selected twice
