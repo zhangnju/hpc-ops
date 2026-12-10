@@ -6,7 +6,13 @@ import threading
 import torch
 import triton
 import triton.language as tl
-from triton.experimental.tle import language as tle
+
+try:
+    from triton.experimental.tle import language as tle
+except ImportError:  # stock Triton without FlagTree TLE
+    tle = None
+# Compile-time switch: TLE's cumsum when available, tl.cumsum otherwise.
+HAS_TLE = tl.constexpr(tle is not None)
 
 from ..topk.topk import _ordered
 
@@ -232,7 +238,10 @@ def _sample_kernel(
         probabilities = tl.full((K,), 0, tl.float32)
     # Candidates are ordered, so the exclusive prefix decides TopP; the first one
     # is always kept, which keeps the set non-empty for any threshold.
-    exclusive, _ = tle.cumsum(probabilities, 0)
+    if HAS_TLE:
+        exclusive, _ = tle.cumsum(probabilities, 0)
+    else:
+        exclusive = tl.cumsum(probabilities, 0) - probabilities
     topp = tl.load(TOPP + row) if HAS_P else topp_value
     keep = valid & ((topp <= 0) | (positions == 0) | (exclusive < topp))
     if POLICY != 0:

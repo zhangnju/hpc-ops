@@ -7,12 +7,13 @@ import json
 import torch
 
 # tle is imported to check availability; the kernels import tle.language themselves.
+# FlagTree (TLE) is optional: stock Triton >= 3.6 works, with slower fallbacks.
+import triton
+
 try:
     FLAGTREE_VERSION = importlib.metadata.version("flagtree")
-    import triton
-    from triton.experimental import tle  # noqa: F401
-except (ImportError, importlib.metadata.PackageNotFoundError) as exc:
-    raise ImportError("The ROCm backend requires FlagTree >= 0.7 with AMD TLE support") from exc
+except importlib.metadata.PackageNotFoundError:
+    FLAGTREE_VERSION = None
 
 from . import unsupported
 from .fuse_moe import entry as moe
@@ -42,7 +43,7 @@ def register():
             "version": version,
             "git-hash": git_hash,
             "backend": "rocm",
-            "compiler": "flagtree",
+            "compiler": "flagtree" if FLAGTREE_VERSION else "triton",
             "flagtree": FLAGTREE_VERSION,
             "triton": triton.__version__,
         }

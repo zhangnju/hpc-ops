@@ -6,10 +6,15 @@ import os
 import torch
 import triton
 import triton.language as tl
-from triton.experimental.tle import require_tle
-from triton.experimental.tle import language as tle
 
-USE_TLE = os.getenv("HPC_TRITON_USE_TLE", "0") == "1"
+try:
+    from triton.experimental.tle import language as tle
+    from triton.experimental.tle import require_tle
+except ImportError:  # stock Triton without FlagTree TLE
+    tle = None
+    require_tle = None
+
+USE_TLE = os.getenv("HPC_TRITON_USE_TLE", "0") == "1" and tle is not None
 
 
 # Split a [4, BLOCK] tile into its four rows without a transpose in memory; the

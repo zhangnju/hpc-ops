@@ -20,6 +20,7 @@ SCHEMAS = (
     "fuse_moe_pertensor_fp8(Tensor x, Tensor gate_up_weight, Tensor down_weight, Tensor gate_up_scale, Tensor down_scale, Tensor act_and_mul_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, bool use_bf16_mul, Tensor ? output) -> (Tensor)",
     "fuse_moe_blockwise(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)",
     "fuse_moe_blockwise_fp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)",
+    "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
     "gemm_bf16xfp32(Tensor x, Tensor w_high, Tensor w_low, float scale, bool use_fp32_output, bool use_splitk, Tensor? split_flag) -> (Tensor)",
     "gated_mla_gemm(Tensor x, Tensor w, Tensor x2) -> Tensor",
     "group_gemm_fp8(Tensor x, Tensor weight, Tensor seqlens, Tensor cu_seqlens, Tensor y_scale, int num_seq_per_group_avg, Tensor? output, Tensor? tma_desc, Tensor? task_map_workspace) -> (Tensor)",
@@ -69,6 +70,8 @@ DEFERRED = {
     "fuse_moe_pertensor_fp8": "FP8 data path",
     # TODO(amd): fuse_moe_blockwise: FP8 data path.
     "fuse_moe_blockwise": "FP8 data path",
+    # TODO(amd): fuse_moe_mxfp8: MXFP8 data path.
+    "fuse_moe_mxfp8": "MXFP8 data path",
     # TODO(amd): fuse_moe_blockwise_fp8: FP8 data path.
     "fuse_moe_blockwise_fp8": "FP8 data path",
     # TODO(amd): gemm_bf16xfp32: matrix-unit kernel.

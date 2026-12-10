@@ -2,8 +2,13 @@
 # Copyright 2026, The FlagOS Contributors.
 
 import torch
-from triton.experimental.tle import language as tle
-from triton.experimental.tle import require_tle
+
+try:
+    from triton.experimental.tle import language as tle
+    from triton.experimental.tle import require_tle
+except ImportError:  # stock Triton without FlagTree TLE
+    tle = None
+    require_tle = None
 
 from hpc._amd.utils.validation import check_tensor, require
 
@@ -135,7 +140,8 @@ def fused_sampler(
             and penalty_mask.shape[1] >= (width + 7) // 8,
             "invalid penalty_mask shape",
         )
-    require_tle("amd", tle.cumsum)
+    if tle is not None:
+        require_tle("amd", tle.cumsum)
     output = torch.empty((batch, 1), device=logits.device, dtype=torch.int32)
     if not batch:
         return output
