@@ -170,3 +170,96 @@ def test_attention_prefill_bf16(
     gt = gt.reshape(-1, num_head_q, num_dim_v)
 
     assert allclose(gt, my, atol=0.016)
+
+
+def _fp32_reference(q, k, v, seq_list):
+    """Per-sequence causal attention in fp32, GQA by repeating the kv heads."""
+    hq, hkv, dq = q.shape[1], k.shape[1], q.shape[2]
+    out = torch.zeros((q.shape[0], hq, v.shape[2]), dtype=torch.float32, device=q.device)
+    row = 0
+    for length in seq_list:
+        if length:
+            qi = q[row : row + length].float().transpose(0, 1)  # [Hq, L, Dq]
+            ki = k[row : row + length].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
+            vi = v[row : row + length].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
+            s = (qi @ ki.transpose(1, 2)) / math.sqrt(dq)
+            mask = torch.triu(torch.ones(length, length, dtype=torch.bool, device=q.device), 1)
+            p = F.softmax(s.masked_fill(mask, float("-inf")), dim=-1)
+            out[row : row + length] = (p @ vi).transpose(0, 1)
+        row += length
+    return out
+
+
+def _run(seq_list, hq, hkv, dq, dv, seed=1):
+    torch.manual_seed(seed)
+    total = sum(seq_list)
+    q = (torch.randn((total, hq, dq), device="cuda") / math.sqrt(dq)).to(torch.bfloat16)
+    k = (torch.randn((total, hkv, dq), device="cuda") / math.sqrt(dq)).to(torch.bfloat16)
+    v = torch.randn((total, hkv, dv), device="cuda").to(torch.bfloat16)
+    seqlens = torch.tensor(seq_list, dtype=torch.int32, device="cuda")
+    cu = torch.cumsum(torch.cat([torch.zeros(1, dtype=torch.int32, device="cuda"), seqlens]), 0).to(torch.int32)
+    out = hpc.attention_prefill_bf16(q, k, v, seqlens, cu, max(seq_list) if seq_list else 0)
+    return out, _fp32_reference(q, k, v, seq_list)
+
+
+@pytest.mark.parametrize("hq,hkv", [(1, 1), (4, 1), (8, 2), (16, 2), (32, 4), (8, 8)])
+@pytest.mark.parametrize("seq_list", [[1], [7, 129], [128, 127, 1], [300, 0, 64, 513], [1024]])
+def test_attention_prefill_gqa_and_ragged_lengths(hq, hkv, seq_list):
+    out, ref = _run(seq_list, hq, hkv, 128, 128)
+    assert out.shape == ref.shape and out.dtype == torch.bfloat16
+    assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("dq,dv", [(64, 64), (128, 64), (64, 128), (256, 256), (128, 128)])
+def test_attention_prefill_head_dims(dq, dv):
+    out, ref = _run([200, 33], 8, 2, dq, dv)
+    assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
+
+
+def test_attention_prefill_causality_and_isolation_between_sequences():
+    # Changing a later token must not change earlier outputs, nor another sequence's.
+    torch.manual_seed(5)
+    seq_list = [96, 64]
+    q = torch.randn((160, 4, 128), device="cuda").to(torch.bfloat16) / 11
+    k = torch.randn((160, 1, 128), device="cuda").to(torch.bfloat16) / 11
+    v = torch.randn((160, 1, 128), device="cuda").to(torch.bfloat16)
+    seqlens = torch.tensor(seq_list, dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0, 96, 160], dtype=torch.int32, device="cuda")
+    base = hpc.attention_prefill_bf16(q, k, v, seqlens, cu, 96)
+    k2, v2 = k.clone(), v.clone()
+    k2[50:96] = torch.randn_like(k2[50:96])
+    v2[50:96] = torch.randn_like(v2[50:96])
+    changed = hpc.attention_prefill_bf16(q, k2, v2, seqlens, cu, 96)
+    assert torch.equal(base[:50], changed[:50])  # earlier tokens of the same sequence
+    assert torch.equal(base[96:], changed[96:])  # the other sequence
+    assert not torch.equal(base[50:96], changed[50:96])
+
+
+def test_attention_prefill_output_buffer_and_empty_inputs():
+    out, ref = _run([40, 9], 4, 1, 128, 128)
+    buf = torch.full_like(out, 3.0)
+    q = torch.randn((49, 4, 128), device="cuda").to(torch.bfloat16)
+    k = torch.randn((49, 1, 128), device="cuda").to(torch.bfloat16)
+    v = torch.randn((49, 1, 128), device="cuda").to(torch.bfloat16)
+    seqlens = torch.tensor([40, 9], dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0, 40, 49], dtype=torch.int32, device="cuda")
+    got = hpc.attention_prefill_bf16(q, k, v, seqlens, cu, 40, output=buf)
+    assert got.data_ptr() == buf.data_ptr()
+    empty = hpc.attention_prefill_bf16(q[:0], k[:0], v[:0], seqlens[:0], cu[:1], 0)
+    assert empty.shape == (0, 4, 128)
+
+
+def test_attention_prefill_rejects_bad_arguments():
+    q = torch.randn((8, 4, 128), device="cuda").to(torch.bfloat16)
+    k = torch.randn((8, 1, 128), device="cuda").to(torch.bfloat16)
+    v = torch.randn((8, 1, 128), device="cuda").to(torch.bfloat16)
+    seqlens = torch.tensor([8], dtype=torch.int32, device="cuda")
+    cu = torch.tensor([0, 8], dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError):
+        hpc.attention_prefill_bf16(q.float(), k, v, seqlens, cu, 8)
+    with pytest.raises(RuntimeError):
+        hpc.attention_prefill_bf16(q, k.repeat(1, 3, 1), v.repeat(1, 3, 1), seqlens, cu, 8)  # 4 % 3
+    with pytest.raises(RuntimeError):
+        hpc.attention_prefill_bf16(q, k, v, seqlens, cu[:1], 8)
+    with pytest.raises(RuntimeError):
+        hpc.attention_prefill_bf16(q[:, :, :100].contiguous(), k[:, :, :100].contiguous(), v, seqlens, cu, 8)
