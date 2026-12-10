@@ -1,0 +1,211 @@
+# Copyright (C) 2026 Tencent.
+# Copyright 2026, The FlagOS Contributors.
+
+import functools
+
+import torch
+import triton
+import triton.language as tl
+
+
+@functools.lru_cache(maxsize=None)
+def _num_cus(device_index):
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+_CUS_PER_XCD = {"gfx950": 32, "gfx942": 38}
+
+
+@functools.lru_cache(maxsize=None)
+def _num_xcd(device_index):
+    """XCDs on the device (CU count / CUs per XCD); 1 where the architecture has a single L2."""
+    props = torch.cuda.get_device_properties(device_index)
+    per_xcd = _CUS_PER_XCD.get(props.gcnArchName.split(":")[0])
+    return max(1, round(props.multi_processor_count / per_xcd)) if per_xcd else 1
+
+
+def _grid_tiles(tiles, num_xcd):
+    return triton.cdiv(tiles, num_xcd) * num_xcd if num_xcd > 1 else tiles
+
+
+@triton.jit
+def _tile_order(pid, tiles_m, tiles_n, GROUP_M: tl.constexpr, NUM_XCD: tl.constexpr):
+    """Walk the tiles in groups of GROUP_M rows so concurrent tiles share weight and activation reads.
+
+    Workgroups are dealt round-robin to the XCDs (one L2 each); handing every XCD a contiguous slab
+    of the tile order keeps tiles that share operands on one L2 (+15-20% on the large GEMMs). The
+    grid is padded to a multiple of NUM_XCD and tiles past the real count exit.
+    """
+    total = tiles_m * tiles_n
+    if NUM_XCD > 1:
+        per_xcd = (total + NUM_XCD - 1) // NUM_XCD
+        pid = (pid % NUM_XCD) * per_xcd + pid // NUM_XCD
+    if pid >= total:
+        return 0, 0, False
+    width = GROUP_M * tiles_n
+    group = pid // width
+    first_m = group * GROUP_M
+    size_m = tl.minimum(tiles_m - first_m, GROUP_M)
+    return first_m + (pid % width) % size_m, (pid % width) // size_m, True
+
+
+@triton.jit
+def _bf16xfp32_kernel(
+    X,
+    WH,
+    WL,
+    Y,
+    PARTIAL,
+    scale,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    NUM_XCD: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    FP32_OUT: tl.constexpr,
+):
+    """y = x @ (w_high + scale * w_low).T with the two products accumulated separately."""
+    tiles_m = tl.cdiv(M, BM)
+    tiles_n: tl.constexpr = (N + BN - 1) // BN
+    tile_m, tile_n, valid = _tile_order(tl.program_id(0), tiles_m, tiles_n, GROUP_M, NUM_XCD)
+    if not valid:
+        return
+    split = tl.program_id(1)
+    rows = tile_m * BM + tl.arange(0, BM)
+    cols = tile_n * BN + tl.arange(0, BN)
+    ks = tl.arange(0, BK)
+    row_mask, col_mask = rows < M, cols < N
+    # Each split covers a contiguous range of K blocks.
+    k_blocks: tl.constexpr = (K + BK - 1) // BK
+    per_split: tl.constexpr = (k_blocks + SPLIT_K - 1) // SPLIT_K
+    k_begin = split * per_split * BK
+    k_end = tl.minimum(K, k_begin + per_split * BK)
+    x_ptrs = X + rows[:, None].to(tl.int64) * K + ks[None, :]
+    w_offset = cols[None, :].to(tl.int64) * K + ks[:, None]
+    high = tl.zeros((BM, BN), tl.float32)
+    low = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(k_begin, k_end, BK):
+        k_mask = (k0 + ks) < K
+        x = tl.load(x_ptrs + k0, row_mask[:, None] & k_mask[None, :], other=0.0)
+        wh = tl.load(WH + w_offset + k0, col_mask[None, :] & k_mask[:, None], other=0.0)
+        wl = tl.load(WL + w_offset + k0, col_mask[None, :] & k_mask[:, None], other=0.0)
+        high = tl.dot(x, wh, high)
+        low = tl.dot(x, wl, low)
+    acc = high + low * scale
+    if SPLIT_K == 1:
+        out = Y + rows[:, None].to(tl.int64) * N + cols[None, :]
+        if FP32_OUT:
+            tl.store(out, acc, row_mask[:, None] & col_mask[None, :])
+        else:
+            tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
+    else:
+        part = PARTIAL + (split * M + rows[:, None].to(tl.int64)) * N + cols[None, :]
+        tl.store(part, acc, row_mask[:, None] & col_mask[None, :])
+
+
+@triton.jit
+def _reduce_splits_kernel(PARTIAL, Y, M, N: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr, FP32_OUT: tl.constexpr):
+    offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < M * N
+    total = tl.zeros((BLOCK,), tl.float32)
+    for s in range(SPLIT_K):  # fixed order: the result does not depend on scheduling
+        total += tl.load(PARTIAL + s * M * N + offsets, mask, other=0.0)
+    if FP32_OUT:
+        tl.store(Y + offsets, total, mask)
+    else:
+        tl.store(Y + offsets, total.to(tl.bfloat16), mask)
+
+
+@triton.jit
+def _gated_gemm_kernel(
+    X,
+    W,
+    X2,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    NUM_XCD: tl.constexpr,
+):
+    """y = x2 * sigmoid(x @ w.T), the gate applied to the fp32 accumulator."""
+    tiles_m = tl.cdiv(M, BM)
+    tiles_n: tl.constexpr = (N + BN - 1) // BN
+    tile_m, tile_n, valid = _tile_order(tl.program_id(0), tiles_m, tiles_n, GROUP_M, NUM_XCD)
+    if not valid:
+        return
+    rows = tile_m * BM + tl.arange(0, BM)
+    cols = tile_n * BN + tl.arange(0, BN)
+    ks = tl.arange(0, BK)
+    row_mask, col_mask = rows < M, cols < N
+    x_ptrs = X + rows[:, None].to(tl.int64) * K + ks[None, :]
+    w_ptrs = W + cols[None, :].to(tl.int64) * K + ks[:, None]
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, K, BK):
+        k_mask = (k0 + ks) < K
+        x = tl.load(x_ptrs + k0, row_mask[:, None] & k_mask[None, :], other=0.0)
+        w = tl.load(w_ptrs + k0, col_mask[None, :] & k_mask[:, None], other=0.0)
+        acc = tl.dot(x, w, acc)
+    offsets = rows[:, None].to(tl.int64) * N + cols[None, :]
+    mask = row_mask[:, None] & col_mask[None, :]
+    gate = tl.load(X2 + offsets, mask, other=0.0).to(tl.float32)
+    tl.store(Y + offsets, (gate * tl.sigmoid(acc)).to(tl.bfloat16), mask)
+
+
+def _bf16xfp32_config(m, n, k, device_index):
+    """(BM, BN, BK, warps, stages, split_k) for the router-style GEMM: few tiles and a long K."""
+    bm = 16 if m <= 16 else 32 if m <= 32 else 64 if m <= 128 else 128
+    bn = 64 if n <= 512 or m <= 64 else 128
+    tiles = triton.cdiv(m, bm) * triton.cdiv(n, bn)
+    cus = _num_cus(device_index)
+    split_k = 1
+    # Too few tiles to fill the GPU: split K so there are ~2 programs per CU (K must stay >= 256/split).
+    while tiles * split_k < 2 * cus and split_k < 16 and k // (split_k * 2) >= 256:
+        split_k *= 2
+    return bm, bn, 128, 4 if bm * bn <= 4096 else 8, 2, split_k
+
+
+def gemm_bf16xfp32_async(x, w_high, w_low, scale, fp32_out, out):
+    m, k = x.shape
+    n = w_high.shape[0]
+    if not m or not n:
+        return
+    bm, bn, bk, warps, stages, split_k = _bf16xfp32_config(m, n, k, x.device.index or 0)
+    partial = (
+        torch.empty((split_k, m, n), device=x.device, dtype=torch.float32) if split_k > 1 else None
+    )
+    with torch.cuda.device(x.device):
+        xcd = _num_xcd(x.device.index or 0)
+        _bf16xfp32_kernel[(_grid_tiles(triton.cdiv(m, bm) * triton.cdiv(n, bn), xcd), split_k)](
+            x, w_high, w_low, out, partial, float(scale), m, n, k, bm, bn, bk, 8, xcd, split_k, fp32_out,
+            num_warps=warps, num_stages=stages,
+        )
+        if split_k > 1:
+            block = 1024
+            _reduce_splits_kernel[(triton.cdiv(m * n, block),)](partial, out, m, n, split_k, block, fp32_out, num_warps=4)
+
+
+def gated_mla_gemm_async(x, w, x2, out):
+    m, k = x.shape
+    n = w.shape[0]
+    if not m or not n:
+        return
+    # Swept on MI355 (N=16384, K=6144): small m is bound by the weights, large m by compute.
+    if m <= 128:
+        bm, bn, bk, warps, stages = 64, 64, 128, 4, 2
+    elif m <= 512:
+        bm, bn, bk, warps, stages = 128, 128, 64, 4, 2
+    else:
+        bm, bn, bk, warps, stages = 256, 256, 64, 8, 3
+    xcd = _num_xcd(x.device.index or 0)
+    with torch.cuda.device(x.device):
+        _gated_gemm_kernel[(_grid_tiles(triton.cdiv(m, bm) * triton.cdiv(n, bn), xcd),)](
+            x, w, x2, out, m, n, k, bm, bn, bk, 16, xcd, num_warps=warps, num_stages=stages
+        )

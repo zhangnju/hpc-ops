@@ -5,8 +5,6 @@ SCHEMAS = (
     "fuse_allreduce_rmsnorm_high_throughput(Tensor input, Tensor mc_input, Tensor in_residual, Tensor weight, Tensor signal, int rank, int world_size, int num_max_blocks, float rms_norm_eps, Tensor output, Tensor mc_output, Tensor out_residual) -> ()",
     "fuse_allreduce_rmsnorm_low_latency(Tensor input_x, Tensor multicast_x, Tensor data_buffer_ptrs, Tensor! multinode_x, Tensor buffer_flags, int world_size, int rank, bool rmsnorm_fusion, bool launch_with_pdl, bool use_two_shot, Tensor! output_x, Tensor! residual_out, Tensor residual_in, Tensor weight_gamma, float rms_norm_eps) -> ()",
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
-    "gemm_bf16xfp32(Tensor x, Tensor w_high, Tensor w_low, float scale, bool use_fp32_output, bool use_splitk, Tensor? split_flag) -> (Tensor)",
-    "gated_mla_gemm(Tensor x, Tensor w, Tensor x2) -> Tensor",
     "group_gemm_fp8_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
     "group_gemm_fp8_scatter_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor row_indices, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
     "stem_oam_prep_paged_kv(Tensor kcache, Tensor vcache, Tensor kscale, Tensor vscale, Tensor kv_indices, Tensor kv_seq_lens, float lambda_mag, int stem_block_size, int stem_stride, int quant_type) -> (Tensor, Tensor)",
@@ -21,10 +19,6 @@ DEFERRED = {
     "fuse_allreduce_rmsnorm_low_latency": "communication kernel not yet implemented",
     # TODO(amd): fuse_moe_mxfp8: MXFP8 data path.
     "fuse_moe_mxfp8": "MXFP8 data path",
-    # TODO(amd): gemm_bf16xfp32: matrix-unit kernel.
-    "gemm_bf16xfp32": "matrix-unit kernel",
-    # TODO(amd): gated_mla_gemm: matrix-unit kernel.
-    "gated_mla_gemm": "matrix-unit kernel",
     # TODO(amd): group_gemm_fp8_cp_async: FP8 data path.
     "group_gemm_fp8_cp_async": "FP8 data path",
     # TODO(amd): group_gemm_fp8_scatter_cp_async: FP8 data path.
