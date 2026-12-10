@@ -4,7 +4,6 @@
 SCHEMAS = (
     "fuse_allreduce_rmsnorm_high_throughput(Tensor input, Tensor mc_input, Tensor in_residual, Tensor weight, Tensor signal, int rank, int world_size, int num_max_blocks, float rms_norm_eps, Tensor output, Tensor mc_output, Tensor out_residual) -> ()",
     "fuse_allreduce_rmsnorm_low_latency(Tensor input_x, Tensor multicast_x, Tensor data_buffer_ptrs, Tensor! multinode_x, Tensor buffer_flags, int world_size, int rank, bool rmsnorm_fusion, bool launch_with_pdl, bool use_two_shot, Tensor! output_x, Tensor! residual_out, Tensor residual_in, Tensor weight_gamma, float rms_norm_eps) -> ()",
-    "attention_with_kvcache_prefill_fp8(Tensor q, Tensor kcache, Tensor vcache,Tensor qscale, Tensor kscale, Tensor vscale, Tensor cu_seqlens_q,Tensor block_ids, Tensor num_seq_kvcache, int max_seqlens_q, int quant_type,Tensor? output) -> (Tensor)",
     "attention_with_kvcache_blocksparse_prefill_fp8(Tensor q, Tensor kcache, Tensor vcache,Tensor qscale, Tensor kscale, Tensor vscale, Tensor cu_seqlens_q,Tensor block_ids, Tensor num_seq_kvcache, int max_seqlens_q, int quant_type,Tensor? block_mask, Tensor? output) -> (Tensor)",
     "attention_decode_fp8(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, Tensor num_seq_kvcache, Tensor qscale, Tensor kscale, Tensor vscale, int mtp, bool new_kv_included, int quant_type, bool use_splitk, Tensor? task_map, Tensor? split_flag, Tensor? output) -> (Tensor)",
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
@@ -24,8 +23,6 @@ DEFERRED = {
     "fuse_allreduce_rmsnorm_high_throughput": "communication kernel not yet implemented",
     # TODO(amd): fuse_allreduce_rmsnorm_low_latency: communication kernel not yet implemented.
     "fuse_allreduce_rmsnorm_low_latency": "communication kernel not yet implemented",
-    # TODO(amd): attention_with_kvcache_prefill_fp8: FP8 data path.
-    "attention_with_kvcache_prefill_fp8": "FP8 data path",
     # TODO(amd): attention_with_kvcache_blocksparse_prefill_fp8: FP8 data path.
     "attention_with_kvcache_blocksparse_prefill_fp8": "FP8 data path",
     # TODO(amd): attention_decode_fp8: FP8 data path.

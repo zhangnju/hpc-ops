@@ -1,0 +1,130 @@
+"""FP8 attention against a dequantised fp32 reference (the FP8 P @ V product adds a few % error)."""
+
+import math
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, os.path.realpath(list(Path(__file__).parent.glob("../build/lib.*/"))[0]))
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+import hpc
+
+FP8 = torch.float8_e4m3fn
+PER_TOKEN = hpc.QuantType.QPERTOKEN_PERHEAD_KPERTOKEN_PERHEAD_VPERHEAD
+PER_TENSOR = hpc.QuantType.QPERTOKEN_PERHEAD_KPERTENSOR_VPERTENSOR
+
+
+def _make(q_lens, kv_lens, hq, hkv, dim, block_size, mode, layout="NHD", seed=4):
+    torch.manual_seed(seed)
+    b = len(q_lens)
+    pad = (max(q_lens) + 127) // 128 * 128
+    q8 = (torch.randn((sum(q_lens), hq, dim), device="cuda") / math.sqrt(dim)).to(FP8)
+    qscale = torch.rand((b, hq, pad), device="cuda") / 5 + 0.05
+    blocks = [(n + block_size - 1) // block_size for n in kv_lens]
+    pool = sum(blocks) + 4
+    k8 = (torch.randn((pool, block_size, hkv, dim), device="cuda") / 2).to(FP8)
+    v8 = torch.randn((pool, block_size, hkv, dim), device="cuda").to(FP8)
+    if layout == "HND":
+        k8 = k8.transpose(1, 2).contiguous().transpose(1, 2)
+        v8 = v8.transpose(1, 2).contiguous().transpose(1, 2)
+    if mode == "tensor":
+        kscale = torch.rand(1, device="cuda") * 2 + 0.5
+        vscale = torch.rand(1, device="cuda") + 0.5
+        k_tok = kscale.expand(pool, block_size, hkv)  # [pool, BS, hkv]
+        v_head = vscale.expand(hkv)
+    else:
+        k_tok_raw = torch.rand((pool, block_size // 32, hkv, 32), device="cuda") + 0.5
+        kscale = k_tok_raw.view(FP8) if seed % 2 else k_tok_raw  # fp8 byte view or plain fp32
+        vscale = torch.rand(hkv, device="cuda") + 0.5
+        k_tok = k_tok_raw.permute(0, 1, 3, 2).reshape(pool, block_size, hkv)
+        v_head = vscale
+    perm = torch.randperm(pool, device="cuda").to(torch.int32)
+    table = torch.zeros((b, max(blocks)), dtype=torch.int32, device="cuda")
+    used = 0
+    for i, n in enumerate(blocks):
+        table[i, :n] = perm[used : used + n]
+        used += n
+    cu = torch.tensor([0] + list(torch.tensor(q_lens).cumsum(0)), dtype=torch.int32, device="cuda")
+    kv = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
+    ref = torch.zeros((sum(q_lens), hq, dim), device="cuda")
+    row = 0
+    for i, (ql, kl) in enumerate(zip(q_lens, kv_lens)):
+        pages = table[i, : blocks[i]].long()
+        k = (k8[pages].float() * k_tok[pages].unsqueeze(-1)).reshape(-1, hkv, dim)[:kl]
+        v = (v8[pages].float() * v_head.view(1, 1, hkv, 1)).reshape(-1, hkv, dim)[:kl]
+        k = k.transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        v = v.transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        qi = (q8[row : row + ql].float() * qscale[i, :, :ql].t().unsqueeze(-1)).transpose(0, 1)
+        s = qi @ k.transpose(1, 2) / math.sqrt(dim)
+        mask = torch.arange(kl, device="cuda")[None, :] > (kl - ql + torch.arange(ql, device="cuda"))[:, None]
+        ref[row : row + ql] = (F.softmax(s.masked_fill(mask, float("-inf")), -1) @ v).transpose(0, 1)
+        row += ql
+    return q8, k8, v8, qscale, kscale, vscale, cu, table, kv, max(q_lens), ref
+
+
+def _close(out, ref):
+    err = (out.float() - ref).abs()
+    assert err.max() < 0.08 * ref.abs().max() + 0.02, float(err.max())
+    assert err.mean() < 0.01 * ref.abs().mean() + 0.002
+
+
+@pytest.mark.parametrize("mode", ["tensor", "token"])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+@pytest.mark.parametrize("block_size", [32, 64, 128])
+@pytest.mark.parametrize("q_lens,kv_lens", [([1], [1]), ([100, 7], [300, 7]), ([64, 130, 1], [64, 1000, 129]), ([512], [512])])
+def test_fp8_prefill_modes_layouts_and_lengths(mode, layout, block_size, q_lens, kv_lens):
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, ref = _make(q_lens, kv_lens, 8, 2, 128, block_size, mode, layout)
+    qt = PER_TENSOR if mode == "tensor" else PER_TOKEN
+    out = hpc.attention_with_kvcache_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=qt)
+    assert out.dtype == torch.bfloat16 and out.shape == ref.shape
+    _close(out, ref)
+
+
+@pytest.mark.parametrize("hq,hkv", [(1, 1), (4, 1), (16, 2), (32, 4)])
+@pytest.mark.parametrize("mode", ["tensor", "token"])
+def test_fp8_prefill_gqa_ratios(hq, hkv, mode):
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, ref = _make([200, 33], [700, 33], hq, hkv, 128, 64, mode)
+    qt = PER_TENSOR if mode == "tensor" else PER_TOKEN
+    _close(hpc.attention_with_kvcache_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=qt), ref)
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_fp8_prefill_head_dims(dim):
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, ref = _make([50, 20], [200, 20], 4, 1, dim, 64, "tensor")
+    _close(hpc.attention_with_kvcache_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=PER_TENSOR), ref)
+
+
+def test_fp8_prefill_ignores_stale_cache_beyond_kv_len_and_fills_output_buffer():
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, ref = _make([20], [50], 4, 1, 128, 64, "tensor")
+    out = hpc.attention_with_kvcache_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=PER_TENSOR)
+    page = int(table[0, 0])
+    k2, v2 = k8.clone(), v8.clone()
+    k2[page, 50:] = torch.tensor(400.0).to(FP8)
+    v2[page, 50:] = torch.tensor(400.0).to(FP8)
+    buf = torch.zeros_like(out)
+    again = hpc.attention_with_kvcache_prefill_fp8(q8, k2, v2, qs, ks, vs, cu, table, kv, mq, quant_type=PER_TENSOR, output=buf)
+    assert again.data_ptr() == buf.data_ptr() and torch.equal(out, buf)
+
+
+def test_fp8_prefill_rejects_bad_arguments():
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, ref = _make([8], [8], 4, 1, 128, 64, "tensor")
+    call = lambda **kw: hpc.attention_with_kvcache_prefill_fp8(  # noqa: E731
+        kw.get("q", q8), kw.get("k", k8), kw.get("v", v8), kw.get("qs", qs), kw.get("ks", ks), kw.get("vs", vs),
+        cu, table, kv, kw.get("mq", mq), quant_type=kw.get("qt", PER_TENSOR))
+    call()
+    with pytest.raises(RuntimeError):
+        call(q=q8.to(torch.bfloat16))
+    with pytest.raises(RuntimeError):
+        call(k=k8.to(torch.bfloat16))
+    with pytest.raises(RuntimeError):
+        call(ks=torch.ones(2, device="cuda"))
+    with pytest.raises(RuntimeError):
+        call(qs=qs[:, :, :4].contiguous())  # fewer scale columns than max_seqlens_q
+    with pytest.raises(RuntimeError):
+        call(qt=hpc.QuantType.QPERTENSOR_KPERTENSOR_VPERTENSOR)
+    with pytest.raises(RuntimeError):
+        call(qt=PER_TOKEN)  # per-token needs per-token k scales
