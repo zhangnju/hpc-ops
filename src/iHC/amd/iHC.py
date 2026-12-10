@@ -532,6 +532,10 @@ def fuse_ihc_post_async(x, residual, H_post, y):
             block, waves = 512, 8
         elif batch < 512:
             block, waves = 256, 1
+        elif batch >= 4096:
+            # MI355 (wave64): 16 waves over 2K-wide tiles; T=16384 270us -> 202us (D=4096),
+            # 437us -> 317us (D=6144). Smaller batches sit in the MALL and tie.
+            block, waves = 2048, 16
         else:
             block, waves = 1024, 2
         with torch.cuda.device(x.device):
