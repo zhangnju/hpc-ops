@@ -8,6 +8,7 @@ from hpc._amd.utils.validation import check_bf16, check_tensor, require
 from hpc._amd.group_gemm.reformat import get_reformat_tile_size
 
 from .fuse_moe import fuse_moe_blockwise_async, fuse_moe_pertensor_async
+from .mxfp8 import fuse_moe_mxfp8_async
 from .gather import gather_rows_async, route_tokens
 from .reduce import reduce_async
 
@@ -34,6 +35,7 @@ SCHEMAS = (
     _FUSE_MOE_SCHEMA.format(name="fuse_moe_pertensor_fp8"),
     _FUSE_MOE_BLOCKWISE_SCHEMA.format(name="fuse_moe_blockwise"),
     _FUSE_MOE_BLOCKWISE_SCHEMA.format(name="fuse_moe_blockwise_fp8"),
+    "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
 )
 
 
@@ -260,6 +262,92 @@ def fuse_moe_blockwise(
     return output
 
 
+def fuse_moe_mxfp8(
+    x,
+    x_scale,
+    gate_up_weight,
+    gate_up_weight_scale,
+    down_weight,
+    down_weight_scale,
+    topk_ids,
+    topk_scale,
+    shared_output,
+    rank_ep,
+    num_expert_total,
+    limit,
+    output=None,
+):
+    """MXFP8 fused MoE (weights MXFP8 or packed MXFP4), see hpc.fuse_moe_mxfp8.
+
+    Activations, scales and weights are consumed as given: UE8M0 scales per 32 along K, the weight
+    scales in the flashinfer layout_128x4, gate/up rows interleaved 16 at a time. Both GEMMs use the
+    gfx950 block-scaled matrix instructions.
+    """
+    fp8 = torch.float8_e4m3fn
+    check_tensor(x, x, fp8, "x")
+    check_tensor(x_scale, x, torch.uint8, "x_scale")
+    for name, tensor in (("gate_up_weight_scale", gate_up_weight_scale), ("down_weight_scale", down_weight_scale)):
+        check_tensor(tensor, x, torch.uint8, name)
+    check_tensor(topk_ids, x, torch.int32, "topk_ids")
+    check_tensor(topk_scale, x, torch.float32, "topk_scale")
+    require(x.ndim == 2 and topk_ids.ndim == 2 and topk_ids.shape == topk_scale.shape and x.shape[0] == topk_ids.shape[0], "x, topk_ids and topk_scale must share num_seq")
+    require(gate_up_weight.ndim == 3 and down_weight.ndim == 3, "weights must be 3-D")
+    fp4 = gate_up_weight.dtype == torch.uint8
+    require(
+        (gate_up_weight.dtype == down_weight.dtype) and (fp4 or gate_up_weight.dtype == fp8),
+        "gate_up_weight and down_weight must both be float8_e4m3fn (mxfp8) or both uint8 (packed mxfp4)",
+    )
+    for tensor in (gate_up_weight, down_weight):
+        require(tensor.is_cuda and tensor.is_contiguous(), "weights must be contiguous CUDA tensors")
+    num_seq, hidden = x.shape
+    num_expert = gate_up_weight.shape[0]
+    pack = 2 if fp4 else 1
+    gate_up_width = gate_up_weight.shape[1]
+    require(gate_up_width % 128 == 0 and hidden % 128 == 0, "hidden and 2 * intermediate must be multiples of 128")
+    inter = gate_up_width // 2
+    require(inter % 128 == 0, "intermediate must be a multiple of 128")
+    require(gate_up_weight.shape == (num_expert, gate_up_width, hidden // pack), "gate_up_weight has the wrong shape")
+    require(down_weight.shape == (num_expert, hidden, inter // pack), "down_weight must be [E, hidden, intermediate(/2)]")
+    require(x_scale.shape == (num_seq, hidden // 32), "x_scale must be [num_seq, hidden/32]")
+    require(gate_up_weight_scale.shape == (num_expert, gate_up_width, hidden // 32), "gate_up_weight_scale must be [E, 2I, hidden/32]")
+    require(down_weight_scale.shape == (num_expert, hidden, inter // 32), "down_weight_scale must be [E, hidden, intermediate/32]")
+    # The CUDA op needs these for cp.async/TMA; the same contract keeps callers portable.
+    require(x.data_ptr() % 16 == 0 and x_scale.data_ptr() % 4 == 0, "x must be 16B and x_scale 4B aligned")
+    weight_alignment = 32 if fp4 else 16
+    require(
+        gate_up_weight.data_ptr() % weight_alignment == 0 and down_weight.data_ptr() % weight_alignment == 0,
+        f"{'mxfp4' if fp4 else 'mxfp8'} weights must be {weight_alignment}B aligned",
+    )
+    require(
+        gate_up_weight_scale.data_ptr() % 16 == 0 and down_weight_scale.data_ptr() % 16 == 0,
+        "weight scales must be 16B aligned",
+    )
+    require(0 < num_expert <= 512, "num_expert_local must be in [1, 512]")
+    require(topk_ids.shape[1] >= 1 and topk_ids.shape[1] <= 128, "num_topk must be in [1, 128]")
+    require(rank_ep >= 0 and num_expert_total >= num_expert * (rank_ep + 1), "rank_ep / num_expert_total mismatch")
+    if shared_output is not None:
+        # Only read, so any layout is fine; the reduction wants rows it can address directly.
+        require(
+            shared_output.is_cuda and shared_output.device == x.device and shared_output.dtype == torch.bfloat16,
+            "shared_output must be a bfloat16 tensor on the same GPU as x",
+        )
+        require(shared_output.shape == (num_seq, hidden), "shared_output must be [num_seq, hidden]")
+        if not shared_output.is_contiguous():
+            shared_output = shared_output.contiguous()
+    if output is None:
+        output = torch.empty((num_seq, hidden), device=x.device, dtype=torch.bfloat16)
+    else:
+        check_bf16(output, x, "output")
+        require(output.shape == (num_seq, hidden), "output must be [num_seq, hidden]")
+        require(output.data_ptr() % 16 == 0, "output must be 16B aligned")
+    if num_seq:
+        fuse_moe_mxfp8_async(
+            x, x_scale, gate_up_weight, gate_up_weight_scale, down_weight, down_weight_scale, topk_ids,
+            topk_scale, shared_output, rank_ep, num_expert_total, float(limit), output,
+        )
+    return output
+
+
 def register(library):
     implementations = {
         "reduce": reduce,
@@ -268,6 +356,7 @@ def register(library):
         "fuse_moe_pertensor_fp8": fuse_moe,
         "fuse_moe_blockwise": fuse_moe_blockwise,
         "fuse_moe_blockwise_fp8": fuse_moe_blockwise,
+        "fuse_moe_mxfp8": fuse_moe_mxfp8,
     }
     for schema in SCHEMAS:
         library.define(schema)
@@ -275,4 +364,3 @@ def register(library):
         library.impl(name, implementations[name], "CUDA")
 
 
-# TODO(amd): the MXFP8 fused MoE entry is not implemented yet.
