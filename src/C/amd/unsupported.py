@@ -6,9 +6,7 @@ SCHEMAS = (
     "fuse_allreduce_rmsnorm_low_latency(Tensor input_x, Tensor multicast_x, Tensor data_buffer_ptrs, Tensor! multinode_x, Tensor buffer_flags, int world_size, int rank, bool rmsnorm_fusion, bool launch_with_pdl, bool use_two_shot, Tensor! output_x, Tensor! residual_out, Tensor residual_in, Tensor weight_gamma, float rms_norm_eps) -> ()",
     "attention_with_kvcache_prefill_fp8(Tensor q, Tensor kcache, Tensor vcache,Tensor qscale, Tensor kscale, Tensor vscale, Tensor cu_seqlens_q,Tensor block_ids, Tensor num_seq_kvcache, int max_seqlens_q, int quant_type,Tensor? output) -> (Tensor)",
     "attention_with_kvcache_blocksparse_prefill_fp8(Tensor q, Tensor kcache, Tensor vcache,Tensor qscale, Tensor kscale, Tensor vscale, Tensor cu_seqlens_q,Tensor block_ids, Tensor num_seq_kvcache, int max_seqlens_q, int quant_type,Tensor? block_mask, Tensor? output) -> (Tensor)",
-    "attention_decode_bf16(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, Tensor num_seq_kvcache, int mtp, bool new_kv_included, bool use_splitk, Tensor? task_map, Tensor? split_flag, Tensor? output) -> (Tensor)",
     "attention_decode_fp8(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, Tensor num_seq_kvcache, Tensor qscale, Tensor kscale, Tensor vscale, int mtp, bool new_kv_included, int quant_type, bool use_splitk, Tensor? task_map, Tensor? split_flag, Tensor? output) -> (Tensor)",
-    "assign_attention_decode_task(Tensor num_seq_kvcache, int num_head_kv, int num_seq_q, bool new_kv_included, int min_process_len, Tensor? task_map) -> (Tensor)",
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
     "gemm_bf16xfp32(Tensor x, Tensor w_high, Tensor w_low, float scale, bool use_fp32_output, bool use_splitk, Tensor? split_flag) -> (Tensor)",
     "gated_mla_gemm(Tensor x, Tensor w, Tensor x2) -> Tensor",
@@ -30,12 +28,8 @@ DEFERRED = {
     "attention_with_kvcache_prefill_fp8": "FP8 data path",
     # TODO(amd): attention_with_kvcache_blocksparse_prefill_fp8: FP8 data path.
     "attention_with_kvcache_blocksparse_prefill_fp8": "FP8 data path",
-    # TODO(amd): attention_decode_bf16: matrix-unit kernel.
-    "attention_decode_bf16": "matrix-unit kernel",
     # TODO(amd): attention_decode_fp8: FP8 data path.
     "attention_decode_fp8": "FP8 data path",
-    # TODO(amd): assign_attention_decode_task: kernel not yet ported to Triton.
-    "assign_attention_decode_task": "kernel not yet ported to Triton",
     # TODO(amd): fuse_moe_mxfp8: MXFP8 data path.
     "fuse_moe_mxfp8": "MXFP8 data path",
     # TODO(amd): gemm_bf16xfp32: matrix-unit kernel.
@@ -72,5 +66,3 @@ def register(library):
         name = schema.split("(", 1)[0]
         entry = _unimplemented(name, DEFERRED[name])
         library.impl(name, entry, "CUDA")
-        if name == "assign_attention_decode_task":
-            library.impl(name, entry, "CPU")

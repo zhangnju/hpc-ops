@@ -240,3 +240,143 @@ def test_attn_bf16_sm90(
         use_dynamic_sched,
         kvcache_shape,
     )
+
+
+def _decode_case(num_batch, ntok, kv_before, hq, hkv, dim, block_size, layout="NHD", seed=3):
+    """Cache with the new tokens already written; returns inputs and an fp32 reference."""
+    torch.manual_seed(seed)
+    totals = [n + ntok for n in kv_before]
+    blocks = [(n + block_size - 1) // block_size for n in totals]
+    pool = sum(blocks) + 5
+    kc = (torch.randn((pool, block_size, hkv, dim), device="cuda") / 4).to(torch.bfloat16)
+    vc = torch.randn((pool, block_size, hkv, dim), device="cuda").to(torch.bfloat16)
+    if layout == "HND":
+        kc = kc.transpose(1, 2).contiguous().transpose(1, 2)
+        vc = vc.transpose(1, 2).contiguous().transpose(1, 2)
+    perm = torch.randperm(pool, device="cuda").to(torch.int32)
+    table = torch.zeros((num_batch, max(blocks)), dtype=torch.int32, device="cuda")
+    used = 0
+    for i, n in enumerate(blocks):
+        table[i, :n] = perm[used : used + n]
+        used += n
+    q = (torch.randn((num_batch * ntok, hq, dim), device="cuda") / math.sqrt(dim)).to(torch.bfloat16)
+    ref = torch.zeros((num_batch * ntok, hq, dim), device="cuda")
+    for i in range(num_batch):
+        pages = table[i, : blocks[i]].long()
+        k = kc[pages].reshape(-1, hkv, dim)[: totals[i]].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        v = vc[pages].reshape(-1, hkv, dim)[: totals[i]].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        qi = q[i * ntok : (i + 1) * ntok].float().transpose(0, 1)
+        s = qi @ k.transpose(1, 2) / math.sqrt(dim)
+        mask = torch.arange(totals[i], device="cuda")[None, :] > (kv_before[i] + torch.arange(ntok, device="cuda"))[:, None]
+        ref[i * ntok : (i + 1) * ntok] = (F.softmax(s.masked_fill(mask, float("-inf")), -1) @ v).transpose(0, 1)
+    return q, kc, vc, table, torch.tensor(kv_before, dtype=torch.int32, device="cuda"), ref
+
+
+@pytest.mark.parametrize("splitk", [True, False])
+@pytest.mark.parametrize("new_kv_included", [True, False])
+@pytest.mark.parametrize("mtp", [0, 1, 4])
+@pytest.mark.parametrize("hq,hkv", [(8, 1), (32, 4), (16, 16), (4, 2)])
+def test_decode_modes_mtp_and_head_ratios(splitk, new_kv_included, mtp, hq, hkv):
+    ntok = mtp + 1
+    kv_before = [1, 63, 64, 65, 700, 3000]
+    q, kc, vc, table, kv, ref = _decode_case(len(kv_before), ntok, kv_before, hq, hkv, 128, 64)
+    given = kv + ntok if new_kv_included else kv
+    out = hpc.attention_decode_bf16(q, kc, vc, table, given, mtp=mtp, new_kv_included=new_kv_included, splitk=splitk)
+    assert out.shape == q.shape and out.dtype == torch.bfloat16
+    assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("block_size", [16, 32, 48, 64, 128])
+@pytest.mark.parametrize("layout", ["NHD", "HND"])
+def test_decode_block_sizes_and_layouts(block_size, layout):
+    q, kc, vc, table, kv, ref = _decode_case(5, 2, [10, 200, 513, 31, 1999], 16, 2, 128, block_size, layout)
+    out = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=1, new_kv_included=False)
+    assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
+
+
+@pytest.mark.parametrize("dim", [64, 128, 256])
+def test_decode_head_dims(dim):
+    q, kc, vc, table, kv, ref = _decode_case(3, 1, [40, 900, 17], 8, 2, dim, 64)
+    out = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=0, new_kv_included=False)
+    assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
+
+
+def test_decode_matches_paged_prefill_kernel():
+    q, kc, vc, table, kv, ref = _decode_case(4, 3, [120, 5, 700, 64], 32, 4, 128, 64)
+    cu = torch.arange(5, device="cuda").to(torch.int32) * 3
+    dec = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=2, new_kv_included=False)
+    pre = hpc.attention_with_kvcache_prefill_bf16(q, kc, vc, cu, table, kv + 3, 3)
+    assert torch.allclose(dec.float(), pre.float(), atol=0.02, rtol=0.02)
+
+
+def test_decode_split_count_does_not_change_the_result_much():
+    # More KV segments change only the order of the reduction.
+    q, kc, vc, table, kv, ref = _decode_case(2, 1, [2900, 3500], 32, 4, 128, 64)
+    a = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=0, splitk=True)
+    b = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=0, splitk=False)
+    assert torch.allclose(a.float(), b.float(), atol=0.01, rtol=0.01)
+    assert torch.allclose(a.float(), ref, atol=0.02, rtol=0.02)
+
+
+def test_decode_ignores_garbage_beyond_the_valid_length():
+    q, kc, vc, table, kv, ref = _decode_case(2, 1, [30, 90], 8, 1, 128, 64)
+    kc2, vc2 = kc.clone(), vc.clone()
+    for i, n in enumerate([31, 91]):
+        page, slot = int(table[i, n // 64]), n % 64
+        kc2[page, slot:] = 1e4
+        vc2[page, slot:] = 1e4
+    out = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=0)
+    again = hpc.attention_decode_bf16(q, kc2, vc2, table, kv, mtp=0)
+    assert torch.equal(out, again)
+
+
+def test_decode_cuda_graph_replay_with_new_lengths():
+    q, kc, vc, table, kv, ref = _decode_case(8, 2, [500] * 8, 32, 4, 128, 64)
+    hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=1)
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            out = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=1)
+    kv.copy_(torch.tensor([100, 200, 300, 400, 450, 10, 1, 499], dtype=torch.int32, device="cuda"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=1))
+
+
+def test_decode_accepts_scheduler_buffers_and_empty_batch():
+    q, kc, vc, table, kv, ref = _decode_case(3, 1, [50, 60, 70], 8, 1, 128, 64)
+    task_map = hpc.get_attention_decode_task_workspace(3, 200, 1, min_process_len=64)
+    hpc.assign_attention_decode_task(kv + 1, task_map, 1, 0, True, min_process_len=64)
+    flag = torch.zeros(16, dtype=torch.int32, device="cuda")
+    out = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=0, task_map=task_map, split_flag=flag)
+    assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
+    empty = hpc.attention_decode_bf16(q[:0], kc, vc, table[:0], kv[:0], mtp=0)
+    assert empty.shape == (0, 8, 128)
+
+
+def test_assign_attention_decode_task_cpu_and_gpu_agree_and_keep_workspace_geometry():
+    lens = torch.tensor([100, 1, 5000, 64], dtype=torch.int32)
+    host = hpc.get_attention_decode_task_workspace(4, 5100, 2, min_process_len=128)
+    dev = hpc.get_attention_decode_task_workspace(4, 5100, 2, min_process_len=128)
+    geometry = host.view(torch.int32)[2:5].clone()
+    hpc.assign_attention_decode_task(lens, host, 2, 0, True, min_process_len=128)
+    hpc.assign_attention_decode_task(lens.cuda(), dev, 2, 0, True, min_process_len=128)
+    assert torch.equal(host.view(torch.int32)[2:5], geometry)  # allocator fields untouched
+    assert torch.equal(host.cpu(), dev.cpu())
+    table = dev[48 : 48 + 4 * 2 * 4].view(torch.int32).cpu().reshape(4, 2)
+    assert table[:, 0].tolist() == [1, 1, 40, 1] and torch.equal(table[:, 0], table[:, 1])
+
+
+def test_decode_rejects_bad_arguments():
+    q, kc, vc, table, kv, ref = _decode_case(2, 1, [20, 30], 8, 1, 128, 64)
+    with pytest.raises(RuntimeError):
+        hpc.attention_decode_bf16(q.float(), kc, vc, table, kv, mtp=0)
+    with pytest.raises(RuntimeError):
+        hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=1)  # rows != batch * (mtp + 1)
+    with pytest.raises(RuntimeError):
+        hpc.attention_decode_bf16(q, kc, vc, table.long(), kv, mtp=0)
+    with pytest.raises(RuntimeError):
+        hpc.attention_decode_bf16(q, kc, vc, table, kv[:1], mtp=0)
+    with pytest.raises(RuntimeError):
+        hpc.attention_decode_bf16(q, kc[:, :, :, ::2], vc, table, kv, mtp=0)

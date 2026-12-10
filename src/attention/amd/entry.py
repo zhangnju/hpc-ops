@@ -5,6 +5,7 @@ import torch
 
 from hpc._amd.utils.validation import check_tensor, require
 
+from .decode import attention_decode_async
 from .prefill import attention_kvcache_prefill_async, attention_prefill_async
 
 
@@ -14,6 +15,11 @@ SCHEMAS = (
     "attention_with_kvcache_prefill_bf16(Tensor q, Tensor kcache, Tensor vcache, "
     "Tensor cu_seqlens_q, Tensor block_ids, Tensor num_seq_kvcache, int max_seqlens_q, "
     "Tensor? output) -> (Tensor)",
+    "attention_decode_bf16(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, "
+    "Tensor num_seq_kvcache, int mtp, bool new_kv_included, bool use_splitk, Tensor? task_map, "
+    "Tensor? split_flag, Tensor? output) -> (Tensor)",
+    "assign_attention_decode_task(Tensor num_seq_kvcache, int num_head_kv, int num_seq_q, "
+    "bool new_kv_included, int min_process_len, Tensor? task_map) -> (Tensor)",
 )
 
 
@@ -91,12 +97,113 @@ def attention_with_kvcache_prefill_bf16(
     return output
 
 
+_TASK_HEADER_BYTES = 48
+
+
+def _validate_cache(name, cache, q):
+    require(cache.is_cuda and cache.device == q.device, f"{name} must be on the same GPU as q")
+    require(cache.dtype == torch.bfloat16, f"{name} must be bfloat16")
+    require(cache.ndim == 4, f"{name} must be [num_blocks, block_size, num_head_kv, dim]")
+    require(cache.stride(3) == 1, f"{name} must be contiguous along the head dimension")
+
+
+def attention_decode_bf16(
+    q,
+    kcache,
+    vcache,
+    block_ids,
+    num_seq_kvcache,
+    mtp,
+    new_kv_included,
+    use_splitk,
+    task_map=None,
+    split_flag=None,
+    output=None,
+):
+    """Decode attention over a paged KV cache with mtp + 1 query tokens per request.
+
+    The new tokens' K/V are already in the cache. num_seq_kvcache is the length before them
+    (or including them when new_kv_included). The KV range is split over several programs and
+    merged afterwards; the split depends only on static sizes, so the op is graph-capturable.
+    task_map and split_flag are CUDA scheduling buffers: accepted, validated and not used.
+    """
+    check_tensor(q, q, torch.bfloat16, "q")
+    check_tensor(block_ids, q, torch.int32, "block_ids")
+    check_tensor(num_seq_kvcache, q, torch.int32, "num_seq_kvcache")
+    _validate_cache("kcache", kcache, q)
+    _validate_cache("vcache", vcache, q)
+    require(mtp >= 0, "mtp must be non-negative")
+    require(q.ndim == 3, "q must be [num_batch * (mtp + 1), num_head_q, dim_qk]")
+    total, hq, dq = q.shape
+    hkv, kdim = kcache.shape[2], kcache.shape[3]
+    require(vcache.shape[:3] == kcache.shape[:3], "kcache and vcache must share their leading dims")
+    require(kdim == dq, "q and kcache must share dim_qk")
+    require(hkv > 0 and hq % hkv == 0, "num_head_q must be a multiple of num_head_kv")
+    dv = vcache.shape[3]
+    require(_is_pow2(dq) and _is_pow2(dv) and 16 <= dq <= 256 and 16 <= dv <= 256, "head dims must be powers of two in [16, 256]")
+    batch = num_seq_kvcache.numel()
+    require(num_seq_kvcache.ndim == 1, "num_seq_kvcache must be [num_batch]")
+    require(total == batch * (mtp + 1), "q must have num_batch * (mtp + 1) rows")
+    require(block_ids.ndim == 2 and block_ids.shape[0] == batch, "block_ids must be [num_batch, max_blocks]")
+    require(block_ids.stride(1) == 1, "block_ids rows must be contiguous")
+    for name, buffer in (("task_map", task_map), ("split_flag", split_flag)):
+        require(buffer is None or (buffer.is_cuda and buffer.is_contiguous()), f"{name} must be a contiguous CUDA tensor")
+    if output is None:
+        output = torch.empty((total, hq, dv), device=q.device, dtype=torch.bfloat16)
+    else:
+        check_tensor(output, q, torch.bfloat16, "output")
+        require(output.shape == (total, hq, dv), "output must be [num_batch * (mtp + 1), num_head_q, dim_v]")
+    attention_decode_async(
+        q, kcache, vcache, block_ids, num_seq_kvcache, int(mtp), bool(new_kv_included), bool(use_splitk), output
+    )
+    return output
+
+
+def assign_attention_decode_task(
+    num_seq_kvcache, num_head_kv, num_seq_q, new_kv_included, min_process_len, task_map=None
+):
+    """Fill the task_map for the CUDA scheduler's API; written in torch so CPU and GPU agree.
+
+    Layout (AMD): 48-byte header of int32s [0] = 0 task records, [1] = total segments,
+    [5] = longest segment count, then one int32 segment count per (request, kv head), zero padded
+    to a multiple of 48 bytes. Header words 2-4 belong to the workspace allocator and are left
+    alone. The AMD decode kernel derives its own split and does not read the table.
+    """
+    require(min_process_len > 0 and num_head_kv > 0, "invalid scheduling parameters")
+    device = num_seq_kvcache.device
+    lengths = num_seq_kvcache.to(torch.int64) + (0 if new_kv_included else num_seq_q)
+    chunks = ((lengths + min_process_len - 1) // min_process_len).clamp(min=1).to(torch.int32)
+    table = chunks.reshape(-1, 1).expand(-1, num_head_kv).reshape(-1).contiguous()
+    table_bytes = (table.numel() * 4 + _TASK_HEADER_BYTES - 1) // _TASK_HEADER_BYTES * _TASK_HEADER_BYTES
+    size = _TASK_HEADER_BYTES + table_bytes
+    if task_map is None:
+        task_map = torch.zeros(size, device=device, dtype=torch.int8)
+    else:
+        require(task_map.dtype == torch.int8 and task_map.numel() >= size, "task_map is too small")
+        require(task_map.device == device, "task_map must live with num_seq_kvcache")
+    # Only the fields owned here are written: get_attention_decode_task_workspace keeps the
+    # geometry (heads, max batch, size) in header words 2-4, which must survive.
+    header = task_map[:_TASK_HEADER_BYTES].view(torch.int32)
+    header[0] = 0
+    header[1] = table.sum() if table.numel() else 0
+    header[5] = table.max() if table.numel() else 0
+    end = _TASK_HEADER_BYTES + table.numel() * 4
+    if table.numel():
+        task_map[_TASK_HEADER_BYTES:end].view(torch.int32).copy_(table)
+    task_map[end : _TASK_HEADER_BYTES + table_bytes].zero_()  # padding, and any stale longer table
+    return task_map
+
+
 def register(library):
     implementations = {
         "attention_prefill_bf16": attention_prefill_bf16,
         "attention_with_kvcache_prefill_bf16": attention_with_kvcache_prefill_bf16,
+        "attention_decode_bf16": attention_decode_bf16,
+        "assign_attention_decode_task": assign_attention_decode_task,
     }
     for schema in SCHEMAS:
         library.define(schema)
         name = schema.split("(", 1)[0]
         library.impl(name, implementations[name], "CUDA")
+        if name == "assign_attention_decode_task":
+            library.impl(name, implementations[name], "CPU")
