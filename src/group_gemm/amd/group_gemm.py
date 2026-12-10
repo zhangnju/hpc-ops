@@ -171,17 +171,30 @@ def _group_gemm_blockwise_kernel(
     tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
 
 
-_NUM_XCD = int(os.environ.get("HPC_AMD_NUM_XCD", "8"))
+# Compute units per XCD for the multi-XCD parts. The XCD count follows from the device's CU count,
+# so compute partitions (SPX/DPX/QPX/CPX) are handled too; other architectures have one L2.
+_CUS_PER_XCD = {"gfx950": 32, "gfx942": 38}
 
 
-def _padded_grid(max_tiles_m, tiles_n):
+def _padded_grid(max_tiles_m, tiles_n, num_xcd):
     tiles = max_tiles_m * tiles_n
-    return (triton.cdiv(tiles, _NUM_XCD) * _NUM_XCD,) if _NUM_XCD > 1 else (tiles,)
+    return (triton.cdiv(tiles, num_xcd) * num_xcd,) if num_xcd > 1 else (tiles,)
 
 
 @functools.lru_cache(maxsize=None)
 def _num_cus(device_index):
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.lru_cache(maxsize=None)
+def _num_xcd(device_index):
+    """XCDs on the device; HPC_AMD_NUM_XCD overrides the detection (1 disables the remap)."""
+    forced = os.environ.get("HPC_AMD_NUM_XCD")
+    if forced:
+        return max(1, int(forced))
+    props = torch.cuda.get_device_properties(device_index)
+    per_xcd = _CUS_PER_XCD.get(props.gcnArchName.split(":")[0])
+    return max(1, round(props.multi_processor_count / per_xcd)) if per_xcd else 1
 
 
 def pick_config(num_seq_per_group_avg, groups, n, device_index):
@@ -210,7 +223,8 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
     # Sum over groups of cdiv(length, bm) never exceeds cdiv(rows, bm) + groups, so the grid
     # needs no device-side tile count; programs past the real total exit immediately.
     max_tiles_m = triton.cdiv(rows, bm) + groups
-    grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn))
+    num_xcd = _num_xcd(x.device.index or 0)
+    grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn), num_xcd)
     with torch.cuda.device(x.device):
         _group_gemm_pertensor_kernel[grid](
             x,
@@ -227,7 +241,7 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
             bm,
             bn,
             bk,
-            _NUM_XCD,
+            num_xcd,
             num_warps=warps,
             num_stages=stages,
         )
@@ -259,7 +273,8 @@ def group_gemm_blockwise_async(
         num_seq_per_group_avg, groups, n, x.device.index or 0
     )
     max_tiles_m = triton.cdiv(rows, bm) + groups
-    grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn))
+    num_xcd = _num_xcd(x.device.index or 0)
+    grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn), num_xcd)
     with torch.cuda.device(x.device):
         _group_gemm_blockwise_kernel[grid](
             x,
@@ -279,7 +294,7 @@ def group_gemm_blockwise_async(
             scale_tile,
             bm,
             bn,
-            _NUM_XCD,
+            num_xcd,
             num_warps=warps,
             num_stages=stages,
         )
