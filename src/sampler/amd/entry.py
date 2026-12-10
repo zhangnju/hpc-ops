@@ -10,7 +10,7 @@ except ImportError:  # stock Triton without FlagTree TLE
     tle = None
     require_tle = None
 
-from hpc._amd.utils.validation import check_tensor, require
+from hpc._amd.utils.validation import check_tensor, require, require_tle_primitive
 
 from .sampler import (
     fused_sampler_async,
@@ -141,7 +141,7 @@ def fused_sampler(
             "invalid penalty_mask shape",
         )
     if tle is not None:
-        require_tle("amd", tle.cumsum)
+        require_tle_primitive(require_tle, tle.cumsum)
     output = torch.empty((batch, 1), device=logits.device, dtype=torch.int32)
     if not batch:
         return output

@@ -6,6 +6,7 @@ import os
 import torch
 import triton
 import triton.language as tl
+from hpc._amd.utils.validation import require_tle_primitive
 
 try:
     from triton.experimental.tle import language as tle
@@ -395,7 +396,7 @@ def fuse_ihc_pre_head_async(
     post_inputs,
 ):
     if USE_TLE:
-        require_tle("amd", tle.extract_tile)
+        require_tle_primitive(require_tle, tle.extract_tile)
     batch, _, hidden = x.shape
     xa, post_in, residual_out = post_inputs if post_inputs is not None else (None, None, None)
     if batch:

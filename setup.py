@@ -164,5 +164,5 @@ setup(
     cmdclass={"build_ext": CMakeBuild, "build_py": BuildPy},
     package_data={"hpc": ["*.so"]} if BACKEND == "cuda" else {},
     options=build_options,
-    install_requires=["torch"] + (["flagtree>=0.7,<0.8"] if BACKEND == "rocm" else []),
+    install_requires=["torch"] + (["flagtree>=0.7"] if BACKEND == "rocm" else []),
 )
