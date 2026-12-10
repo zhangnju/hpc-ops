@@ -379,3 +379,18 @@ def test_fuse_ihc_post_deterministic(num_batch, hidden_dim):
         assert torch.equal(
             hpc.fuse_ihc_post(x, residual, H_post), first
         ), "post is not deterministic"
+
+
+@pytest.mark.parametrize("num_batch", [4099, 8195])
+@pytest.mark.parametrize("hidden_dim", [6144, 4096])
+def test_fuse_ihc_pre_row_group_tail(num_batch, hidden_dim):
+    # Batches that are not a multiple of the row-group size exercise the tail mask.
+    torch.cuda.manual_seed(5)
+    x = torch.rand((num_batch, 4, hidden_dim), device="cuda").to(torch.bfloat16)
+    w = torch.rand((8, 4 * hidden_dim), device="cuda") * 6e-3
+    hc_scale = torch.rand((2,), device="cuda")
+    hc_base = torch.rand((8,), device="cuda")
+    ref_y, ref_H_post = naive_fuse_ihc_pre(x, w, hc_scale, hc_base, 4, 1e-5, 1e-6, 2.0)
+    real_y, real_H_post = hpc.fuse_ihc_pre(x, w, hc_scale, hc_base, 1e-5, 1e-6, 2.0)
+    assert allclose(ref_y, real_y, atol=2e-2, rtol=1e-2)
+    assert allclose(ref_H_post, real_H_post, atol=2e-5, rtol=1e-4)

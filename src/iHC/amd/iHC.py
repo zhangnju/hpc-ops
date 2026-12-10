@@ -407,7 +407,10 @@ def fuse_ihc_pre_head_async(
                 and batch >= 2048
                 and (not head or hidden == 4096)
             ):
-                rows = 4
+                # MI355 (wave64): from ~4K tokens, 8 tokens per program with 4 waves halves
+                # the per-token weight traffic (T=16384: -14..18%); below that it ties.
+                big = batch >= 4096 and not head
+                rows = 8 if big else 4
                 _pre_row_group_kernel[(triton.cdiv(batch, rows),)](
                     x,
                     w,
@@ -429,7 +432,7 @@ def fuse_ihc_pre_head_async(
                     batch % rows != 0,
                     rms_weight is not None,
                     cast_bfloat_for_norm,
-                    num_warps=4 if head else 8,
+                    num_warps=4 if (head or big) else 8,
                     enable_fp_fusion=False,
                 )
                 return
