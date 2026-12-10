@@ -149,7 +149,7 @@ def fused_sampler(
         gumbel_noise is not None or seed > 0,
         "seed must be > 0 when gumbel_noise is not provided",
     )
-    offset = reserve_rng_async(logits, gumbel_noise is not None)
+    rng_state, offset = reserve_rng_async(logits, gumbel_noise is not None)
     shape = sampler_workspace_shape(logits)
     candidates = torch.empty((*shape, max_topk), device=logits.device, dtype=torch.uint64)
     maxima = torch.empty(shape, device=logits.device, dtype=torch.float32)
@@ -171,6 +171,7 @@ def fused_sampler(
         gumbel_noise,
         seed,
         offset,
+        rng_state,
         candidates,
         maxima,
         sums,

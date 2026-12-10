@@ -146,8 +146,17 @@ def _prepare_kernel(
     NEED_SOFTMAX: tl.constexpr,
     rp_value,
     temperature,
+    RNG_STATE,
+    RNG_OFFSET,
+    rng_count,
+    RESERVE_RNG: tl.constexpr,
 ):
     tile, row = tl.program_id(0), tl.program_id(1)
+    if RESERVE_RNG:
+        # One program takes this launch's Philox range; _sample_kernel runs after
+        # this kernel on the same stream, so it reads the offset only once stored.
+        if (tile == 0) & (row == 0):
+            _reserve_rng(RNG_STATE, RNG_OFFSET, rng_count)
     cols = tile * BLOCK + tl.arange(0, BLOCK)
     valid = cols < WIDTH
     x = tl.load(X + row.to(tl.int64) * STRIDE + cols, valid, other=float("-inf")).to(tl.float32)
@@ -326,14 +335,14 @@ def _rng_state(device, shards):
 
 
 def reserve_rng_async(reference, external):
+    """Return (state, offset); the reservation itself runs inside _prepare_kernel."""
     if external:
-        return None
+        return None, None
     device = reference.device
     with torch.cuda.device(device):
         state = _rng_state(device, 1)
         offset = torch.empty((), device=device, dtype=torch.int64)
-        _reserve_rng[(1,)](state, offset, reference.numel(), num_warps=1)
-    return offset
+    return state, offset
 
 
 def sampler_workspace_shape(logits):
@@ -402,6 +411,7 @@ def fused_sampler_async(
     gumbel_noise,
     seed,
     offset,
+    rng_state,
     candidates,
     maxima,
     sums,
@@ -435,6 +445,10 @@ def fused_sampler_async(
             softmax_policy == 1,
             repetition_penalty_val,
             temperature_val,
+            rng_state,
+            offset,
+            logits.numel(),
+            rng_state is not None,
             num_warps=4,
             enable_fp_fusion=False,
         )
