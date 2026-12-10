@@ -96,3 +96,22 @@ def test_count_and_gather_rejects_bad_arguments():
         hpc.count_and_gather(x, ids[:2].contiguous(), 8, 0, 256, 4)
     with pytest.raises(RuntimeError):
         hpc.count_and_gather(x, ids, 0, 0, 256, 4)
+
+
+@pytest.mark.parametrize("count", [1, 2, 31, 256, 4095, 4096, 4097])
+@pytest.mark.parametrize("num_expert,rank_ep", [(1, 0), (8, 0), (100, 1), (512, 0)])
+def test_single_kernel_routing_matches_generic_routing(count, num_expert, rank_ep, monkeypatch):
+    # The fused small-batch router and the sort/scatter fallback must agree bit for bit.
+    from hpc._amd.fuse_moe import gather
+
+    torch.manual_seed(count + num_expert)
+    num_topk = 1 if count % 2 else 2
+    ids = torch.randint(
+        0, num_expert * 3, (count // num_topk or 1, num_topk), dtype=torch.int32, device="cuda"
+    )
+    monkeypatch.setattr(gather, "_SMALL_ROUTE_LIMIT", 1 << 20)
+    fused = gather.route_tokens(ids, num_expert, rank_ep)
+    monkeypatch.setattr(gather, "_SMALL_ROUTE_LIMIT", 0)
+    generic = gather.route_tokens(ids, num_expert, rank_ep)
+    for a, b in zip(fused, generic):
+        assert torch.equal(a, b)
