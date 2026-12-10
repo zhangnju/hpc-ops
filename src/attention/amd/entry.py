@@ -20,6 +20,10 @@ SCHEMAS = (
     "attention_with_kvcache_prefill_fp8(Tensor q, Tensor kcache, Tensor vcache, Tensor qscale, "
     "Tensor kscale, Tensor vscale, Tensor cu_seqlens_q, Tensor block_ids, "
     "Tensor num_seq_kvcache, int max_seqlens_q, int quant_type, Tensor? output) -> (Tensor)",
+    "attention_with_kvcache_blocksparse_prefill_fp8(Tensor q, Tensor kcache, Tensor vcache, "
+    "Tensor qscale, Tensor kscale, Tensor vscale, Tensor cu_seqlens_q, Tensor block_ids, "
+    "Tensor num_seq_kvcache, int max_seqlens_q, int quant_type, Tensor? block_mask, "
+    "Tensor? output) -> (Tensor)",
     "attention_decode_bf16(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, "
     "Tensor num_seq_kvcache, int mtp, bool new_kv_included, bool use_splitk, Tensor? task_map, "
     "Tensor? split_flag, Tensor? output) -> (Tensor)",
@@ -302,7 +306,7 @@ def _fp8_scales(quant_type, qscale, kscale, vscale, q, hkv):
     return True, kscale
 
 
-def attention_with_kvcache_prefill_fp8(
+def _prefill_fp8(
     q,
     kcache,
     vcache,
@@ -314,9 +318,9 @@ def attention_with_kvcache_prefill_fp8(
     num_seq_kvcache,
     max_seqlens_q,
     quant_type,
-    output=None,
+    output,
+    block_mask,
 ):
-    """FP8 paged prefill (same positions and masking as the bf16 op); see hpc docs for the scales."""
     fp8 = torch.float8_e4m3fn
     check_tensor(q, q, fp8, "q")
     check_tensor(cu_seqlens_q, q, torch.int32, "cu_seqlens_q")
@@ -348,11 +352,48 @@ def attention_with_kvcache_prefill_fp8(
     else:
         check_tensor(output, q, torch.bfloat16, "output")
         require(output.shape == (total, hq, dv), "output must be [total_seq, num_head_q, dim_v]")
+    if block_mask is not None:
+        require(block_mask.is_cuda and block_mask.device == q.device, "block_mask must be on the same GPU as q")
+        require(block_mask.dtype in (torch.uint8, torch.bool), "block_mask must be uint8 (or bool)")
+        require(block_mask.ndim == 4 and block_mask.stride(3) == 1, "block_mask must be [num_batch, num_head_q, tile_m, tile_kv]")
+        require(
+            block_mask.shape[0] == batch and block_mask.shape[1] == hq and block_mask.shape[2] * 128 >= max_seqlens_q,
+            "block_mask must cover every request, head and 128-row query tile",
+        )
+        if block_mask.dtype == torch.bool:
+            block_mask = block_mask.view(torch.uint8)
     attention_kvcache_prefill_fp8_async(
         q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, num_seq_kvcache,
-        int(max_seqlens_q), k_per_token, output,
+        int(max_seqlens_q), k_per_token, output, block_mask,
     )
     return output
+
+
+def attention_with_kvcache_prefill_fp8(
+    q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, num_seq_kvcache,
+    max_seqlens_q, quant_type, output=None,
+):
+    """FP8 paged prefill (same positions and masking as the bf16 op); see hpc docs for the scales."""
+    return _prefill_fp8(
+        q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, num_seq_kvcache,
+        max_seqlens_q, quant_type, output, None,
+    )
+
+
+def attention_with_kvcache_blocksparse_prefill_fp8(
+    q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, num_seq_kvcache,
+    max_seqlens_q, quant_type, block_mask=None, output=None,
+):
+    """FP8 paged prefill that only computes the 128x128 blocks marked in block_mask.
+
+    block_mask[b, h, i, j] selects query rows 128i..128i+127 (within request b) against KV
+    positions 128j..128j+127; it is combined with the causal mask. Skipped blocks are never read.
+    A query row left with no active block produces zeros (the CUDA kernel produces NaN there).
+    """
+    return _prefill_fp8(
+        q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, num_seq_kvcache,
+        max_seqlens_q, quant_type, output, block_mask,
+    )
 
 
 def register(library):
@@ -360,6 +401,7 @@ def register(library):
         "attention_prefill_bf16": attention_prefill_bf16,
         "attention_with_kvcache_prefill_bf16": attention_with_kvcache_prefill_bf16,
         "attention_with_kvcache_prefill_fp8": attention_with_kvcache_prefill_fp8,
+        "attention_with_kvcache_blocksparse_prefill_fp8": attention_with_kvcache_blocksparse_prefill_fp8,
         "attention_decode_bf16": attention_decode_bf16,
         "attention_decode_fp8": attention_decode_fp8,
         "assign_attention_decode_task": assign_attention_decode_task,

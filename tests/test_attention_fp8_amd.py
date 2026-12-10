@@ -234,3 +234,88 @@ def test_fp8_decode_rejects_bad_arguments():
         call(mtp=1)  # rows != batch * (mtp + 1)
     with pytest.raises(RuntimeError):
         call(qt=hpc.QuantType.QPERTENSOR_KPERTENSOR_VPERTENSOR)
+
+
+def _block_mask(batch, hq, q_max, kv_max, keep, seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    tiles_q, tiles_kv = (q_max + 127) // 128, (kv_max + 127) // 128
+    return (torch.rand((batch, hq, tiles_q, tiles_kv), device="cuda", generator=g) < keep).to(torch.uint8)
+
+
+def _masked_reference(case, mask):
+    """Dequantised reference with the 128x128 block mask applied on top of causality."""
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, ref_dense = case
+    # recompute with the mask by reusing the dense helper's inputs
+    b, hq, dim = len(kv), q8.shape[1], q8.shape[2]
+    hkv = k8.shape[2]
+    bs = k8.shape[1]
+    k_tok = ks.expand(k8.shape[0], bs, hkv) if ks.numel() == 1 else None
+    ref = torch.zeros(q8.shape, device="cuda")
+    row = 0
+    for i in range(b):
+        ql, kl = int(cu[i + 1] - cu[i]), int(kv[i])
+        pages = table[i, : (kl + bs - 1) // bs].long()
+        k = (k8[pages].float() * k_tok[pages].unsqueeze(-1)).reshape(-1, hkv, dim)[:kl].transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        v = (v8[pages].float() * vs.view(1, 1, 1, 1)).reshape(-1, hkv, dim)[:kl].transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        qi = (q8[row : row + ql].float() * qs[i, :, :ql].t().unsqueeze(-1)).transpose(0, 1)
+        s = qi @ k.transpose(1, 2) / math.sqrt(dim)
+        rows = torch.arange(ql, device="cuda")
+        cols = torch.arange(kl, device="cuda")
+        causal = cols[None, :] > (kl - ql + rows)[:, None]
+        block = ~mask[i][:, rows // 128][:, :, cols // 128].bool() if True else None
+        block = ~torch.stack([mask[i][h][(rows // 128)[:, None], (cols // 128)[None, :]].bool() for h in range(hq)])
+        s = s.masked_fill(causal[None] | block, float("-inf"))
+        p = F.softmax(s, -1).nan_to_num(0.0)
+        ref[row : row + ql] = (p @ v).transpose(0, 1)
+        row += ql
+    return ref
+
+
+@pytest.mark.parametrize("keep", [1.0, 0.6, 0.25])
+@pytest.mark.parametrize("q_lens,kv_lens", [([512], [512]), ([300, 129], [900, 129]), ([1024], [4096])])
+def test_blocksparse_matches_masked_reference(keep, q_lens, kv_lens):
+    case = _make(q_lens, kv_lens, 8, 2, 128, 64, "tensor")
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, _ = case
+    mask = _block_mask(len(q_lens), 8, max(q_lens), max(kv_lens), keep)
+    # every row block keeps its causal diagonal block, as the docs recommend
+    for i, (ql, kl) in enumerate(zip(q_lens, kv_lens)):
+        for r in range((ql + 127) // 128):
+            mask[i, :, r, min((kl - ql + min(ql, r * 128 + 127)) // 128, mask.shape[3] - 1)] = 1
+    out = hpc.attention_with_kvcache_blocksparse_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=PER_TENSOR, block_mask=mask)
+    ref = _masked_reference(case, mask)
+    _close(out, ref)
+
+
+@pytest.mark.parametrize("mode", ["tensor", "token"])
+def test_blocksparse_full_mask_equals_dense(mode):
+    case = _make([400, 77], [1000, 77], 8, 2, 128, 64, mode)
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, _ = case
+    qt = PER_TENSOR if mode == "tensor" else PER_TOKEN
+    full = torch.ones((2, 8, 4, 8), dtype=torch.uint8, device="cuda")
+    sparse = hpc.attention_with_kvcache_blocksparse_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=qt, block_mask=full)
+    dense = hpc.attention_with_kvcache_blocksparse_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=qt, block_mask=None)
+    plain = hpc.attention_with_kvcache_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=qt)
+    assert torch.allclose(sparse.float(), plain.float(), atol=0.02, rtol=0.02)
+    assert torch.equal(dense, plain)
+
+
+def test_blocksparse_row_with_no_active_block_is_zero_and_bool_mask_is_accepted():
+    case = _make([256], [256], 4, 1, 128, 64, "tensor")
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, _ = case
+    mask = torch.ones((1, 4, 2, 2), dtype=torch.bool, device="cuda")
+    mask[0, 1, 0, :] = False  # head 1, first row block: nothing to attend
+    out = hpc.attention_with_kvcache_blocksparse_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=PER_TENSOR, block_mask=mask)
+    assert torch.count_nonzero(out[:128, 1]) == 0 and torch.isfinite(out.float()).all()
+    assert torch.count_nonzero(out[:128, 0]) > 0
+
+
+def test_blocksparse_rejects_bad_masks():
+    case = _make([256], [256], 4, 1, 128, 64, "tensor")
+    q8, k8, v8, qs, ks, vs, cu, table, kv, mq, _ = case
+    call = lambda m: hpc.attention_with_kvcache_blocksparse_prefill_fp8(q8, k8, v8, qs, ks, vs, cu, table, kv, mq, quant_type=PER_TENSOR, block_mask=m)  # noqa: E731
+    with pytest.raises(RuntimeError):
+        call(torch.ones((1, 4, 2, 2), dtype=torch.float32, device="cuda"))
+    with pytest.raises(RuntimeError):
+        call(torch.ones((1, 3, 2, 2), dtype=torch.uint8, device="cuda"))  # wrong head count
+    with pytest.raises(RuntimeError):
+        call(torch.ones((1, 4, 1, 2), dtype=torch.uint8, device="cuda"))  # too few row blocks

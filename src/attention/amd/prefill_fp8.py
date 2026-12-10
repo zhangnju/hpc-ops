@@ -39,6 +39,11 @@ def _attn_kvcache_prefill_fp8_kernel(
     stride_ksc_s,
     stride_ksc_h,
     stride_ksc_t,
+    MASK,
+    stride_mb,
+    stride_mh,
+    stride_mr,
+    MASK_COLS,
     HQ: tl.constexpr,
     HKV: tl.constexpr,
     DQ: tl.constexpr,
@@ -48,6 +53,7 @@ def _attn_kvcache_prefill_fp8_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     K_PER_TOKEN: tl.constexpr,
+    HAS_MASK: tl.constexpr,
 ):
     tile = TILES_M - 1 - tl.program_id(0)
     bh = tl.program_id(1)
@@ -84,38 +90,46 @@ def _attn_kvcache_prefill_fp8_kernel(
     hi = tl.minimum(kv_len, kv_len - q_len + (tile + 1) * BM)
     block_row = BLOCKS + batch.to(tl.int64) * stride_blocks
     for n0 in range(0, hi, BN):
-        offs_n = n0 + tl.arange(0, BN)
-        in_range = offs_n < kv_len
-        pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
-        slot = (offs_n % BS).to(tl.int64)
-        k_rows = tl.load(
-            KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :],
-            mask=in_range[:, None],
-            other=0.0,
-        )
-        s = tl.dot(q, tl.trans(k_rows)) * row_scale[:, None]
-        if K_PER_TOKEN:
-            # One fp32 per (token, head), stored [block, slot // 32, head, slot % 32].
-            k_scale = tl.load(
-                KSCALE + pages * stride_ksc_b + (slot // 32) * stride_ksc_s + kv_head * stride_ksc_h + (slot % 32) * stride_ksc_t,
-                mask=in_range,
+        # A 128x128 mask block (rows are this program's tile, columns 128 KV positions) that is off
+        # is skipped whole: neither its K nor its V is loaded.
+        active = True
+        if HAS_MASK:
+            col = n0 // 128
+            flag = tl.load(MASK + batch.to(tl.int64) * stride_mb + head * stride_mh + tile * stride_mr + col, mask=col < MASK_COLS, other=0)
+            active = flag != 0
+        if active:
+            offs_n = n0 + tl.arange(0, BN)
+            in_range = offs_n < kv_len
+            pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
+            slot = (offs_n % BS).to(tl.int64)
+            k_rows = tl.load(
+                KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :],
+                mask=in_range[:, None],
                 other=0.0,
             )
-            s = s * k_scale[None, :]
-        visible = (offs_n[None, :] <= q_pos[:, None]) & in_range[None, :]
-        s = tl.where(visible, s, float("-inf"))
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-        p = tl.math.exp2(s - m_safe[:, None])
-        alpha = tl.math.exp2(m_i - m_safe)
-        l_i = l_i * alpha + tl.sum(p, 1)
-        v = tl.load(
-            VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :],
-            mask=in_range[:, None],
-            other=0.0,
-        )
-        acc = tl.dot((p * P_SCALE).to(tl.float8e4nv), v, acc * alpha[:, None])
-        m_i = m_new
+            s = tl.dot(q, tl.trans(k_rows)) * row_scale[:, None]
+            if K_PER_TOKEN:
+                # One fp32 per (token, head), stored [block, slot // 32, head, slot % 32].
+                k_scale = tl.load(
+                    KSCALE + pages * stride_ksc_b + (slot // 32) * stride_ksc_s + kv_head * stride_ksc_h + (slot % 32) * stride_ksc_t,
+                    mask=in_range,
+                    other=0.0,
+                )
+                s = s * k_scale[None, :]
+            visible = (offs_n[None, :] <= q_pos[:, None]) & in_range[None, :]
+            s = tl.where(visible, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+            p = tl.math.exp2(s - m_safe[:, None])
+            alpha = tl.math.exp2(m_i - m_safe)
+            l_i = l_i * alpha + tl.sum(p, 1)
+            v = tl.load(
+                VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :],
+                mask=in_range[:, None],
+                other=0.0,
+            )
+            acc = tl.dot((p * P_SCALE).to(tl.float8e4nv), v, acc * alpha[:, None])
+            m_i = m_new
     if K_PER_TOKEN:
         v_scale = tl.load(VSCALE + kv_head)
     else:
@@ -129,7 +143,8 @@ def _attn_kvcache_prefill_fp8_kernel(
 
 
 def attention_kvcache_prefill_fp8_async(
-    q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, kv_lens, max_seqlens_q, k_per_token, out
+    q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, kv_lens, max_seqlens_q, k_per_token, out,
+    block_mask=None,
 ):
     from .prefill import pick_config
 
@@ -139,7 +154,12 @@ def attention_kvcache_prefill_fp8_async(
     if not total or not num_batch or not max_seqlens_q:
         return
     bm, bn, warps, stages = pick_config(max_seqlens_q)
-    bn = max(bn, 64)  # FP8 MFMA wants K >= 64 for the P @ V product
+    bn = max(bn, 64)
+    if block_mask is not None:
+        # One program per 128-row mask block, so each KV step reads a single mask value. Swept on
+        # MI355: a 64-wide KV step with 4 waves is ~1.8x faster than the dense kernel's 128 / 8.
+        bm, bn, warps = 128, 64, 4
+        stages = 1 if k_per_token else 2  # FP8 MFMA wants K >= 64 for the P @ V product
     if k_per_token:
         # The per-token key scale is one more live vector per tile. On top of a kernel that already
         # uses ~256 registers it forces tens to hundreds of spills (11 ms instead of 0.3 ms at
@@ -174,6 +194,9 @@ def attention_kvcache_prefill_fp8_async(
             ks[1],
             ks[2],
             ks[3],
+            block_mask,
+            *(block_mask.stride()[:3] if block_mask is not None else (0, 0, 0)),
+            block_mask.shape[3] if block_mask is not None else 0,
             hq,
             hkv,
             dq,
@@ -183,6 +206,7 @@ def attention_kvcache_prefill_fp8_async(
             bm,
             bn,
             k_per_token,
+            block_mask is not None,
             num_warps=warps,
             num_stages=stages,
         )
