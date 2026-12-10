@@ -159,3 +159,15 @@ def test_group_gemm_rejects_bad_arguments():
         hpc.group_gemm_pertensor_fp8(x, w, seqlens, cu, scale[:1].contiguous(), 4)
     with pytest.raises(RuntimeError):
         hpc.group_gemm_pertensor_fp8(x[:, :128].contiguous(), w, seqlens, cu, scale, 4)
+
+
+@pytest.mark.parametrize("k", [1, 3, 7, 16, 17, 100, 127, 129, 1000, 1030])
+@pytest.mark.parametrize("n", [1, 7, 130, 257])
+@pytest.mark.parametrize("seq_list", [[3], [5, 0, 33, 130], [300] * 4])
+def test_group_gemm_unaligned_k_and_n(k, n, seq_list):
+    # The CUDA kernel needs TMA-aligned shapes; the AMD kernel masks every tail, so any K and N work.
+    x, w, seqlens, cu, scale = _make(seq_list, n, k)
+    avg = max(1, sum(seq_list) // len(seq_list))
+    y = hpc.group_gemm_pertensor_fp8(x, w, seqlens, cu, scale, num_seq_per_group_avg=avg)
+    ref = _ref_by_group(x, w, seqlens, cu, scale)
+    assert allclose(ref.float(), y.float(), rtol=0.05, atol=0.5)

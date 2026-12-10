@@ -2,6 +2,7 @@
 # Copyright 2026, The FlagOS Contributors.
 
 import functools
+import os
 
 import torch
 import triton
@@ -39,6 +40,30 @@ def _locate_tile(
 
 
 @triton.jit
+def _remap_xcd(pid, total, NUM_XCD: tl.constexpr):
+    """Give each XCD a contiguous run of tiles.
+
+    Workgroups are dealt round-robin to the XCDs, each with its own L2, so tiles that share a weight
+    block would otherwise be spread over all of them and each XCD would fetch the block again.
+    The grid is padded to a multiple of NUM_XCD; the caller drops pid >= total.
+    """
+    if NUM_XCD > 1:
+        per_xcd = (total + NUM_XCD - 1) // NUM_XCD
+        return (pid % NUM_XCD) * per_xcd + pid // NUM_XCD
+    return pid
+
+
+@triton.jit
+def _tile_coords(pid, MAX_TILES_M: tl.constexpr, TILES_N: tl.constexpr, NUM_XCD: tl.constexpr):
+    """Flat program id -> (tile_m, tile_n, in_range); tile_m advances fastest so a group's m-tiles
+    run together and share its weight tile. (Visiting n-tiles in blocks was tried: no consistent gain.)
+    """
+    TOTAL: tl.constexpr = MAX_TILES_M * TILES_N
+    pid = _remap_xcd(pid, TOTAL, NUM_XCD)
+    return pid % MAX_TILES_M, pid // MAX_TILES_M, pid < TOTAL
+
+
+@triton.jit
 def _group_gemm_pertensor_kernel(
     X,
     W,
@@ -54,10 +79,13 @@ def _group_gemm_pertensor_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    NUM_XCD: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    tile_m = pid % MAX_TILES_M
-    tile_n = pid // MAX_TILES_M
+    tile_m, tile_n, in_range = _tile_coords(
+        tl.program_id(0), MAX_TILES_M, (N + BN - 1) // BN, NUM_XCD
+    )
+    if not in_range:
+        return
     group, row0, length, _ = _locate_tile(LENGTHS, tile_m, GROUPS, BLOCK_GROUPS, BM, 0)
     if group >= GROUPS:
         return
@@ -99,12 +127,15 @@ def _group_gemm_blockwise_kernel(
     SCALE_TILE: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    NUM_XCD: tl.constexpr,
 ):
     # Scales are per 128 of K (x: per token, w: per 128 of N), so each K step is one scale block.
     BK: tl.constexpr = 128
-    pid = tl.program_id(0)
-    tile_m = pid % MAX_TILES_M
-    tile_n = pid // MAX_TILES_M
+    tile_m, tile_n, in_range = _tile_coords(
+        tl.program_id(0), MAX_TILES_M, (N + BN - 1) // BN, NUM_XCD
+    )
+    if not in_range:
+        return
     group, row0, length, scale_start = _locate_tile(
         LENGTHS, tile_m, GROUPS, BLOCK_GROUPS, BM, SCALE_TILE
     )
@@ -140,6 +171,14 @@ def _group_gemm_blockwise_kernel(
     tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
 
 
+_NUM_XCD = int(os.environ.get("HPC_AMD_NUM_XCD", "8"))
+
+
+def _padded_grid(max_tiles_m, tiles_n):
+    tiles = max_tiles_m * tiles_n
+    return (triton.cdiv(tiles, _NUM_XCD) * _NUM_XCD,) if _NUM_XCD > 1 else (tiles,)
+
+
 @functools.lru_cache(maxsize=None)
 def _num_cus(device_index):
     return torch.cuda.get_device_properties(device_index).multi_processor_count
@@ -171,7 +210,7 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
     # Sum over groups of cdiv(length, bm) never exceeds cdiv(rows, bm) + groups, so the grid
     # needs no device-side tile count; programs past the real total exit immediately.
     max_tiles_m = triton.cdiv(rows, bm) + groups
-    grid = (max_tiles_m * triton.cdiv(n, bn),)
+    grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn))
     with torch.cuda.device(x.device):
         _group_gemm_pertensor_kernel[grid](
             x,
@@ -188,6 +227,7 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
             bm,
             bn,
             bk,
+            _NUM_XCD,
             num_warps=warps,
             num_stages=stages,
         )
@@ -219,7 +259,7 @@ def group_gemm_blockwise_async(
         num_seq_per_group_avg, groups, n, x.device.index or 0
     )
     max_tiles_m = triton.cdiv(rows, bm) + groups
-    grid = (max_tiles_m * triton.cdiv(n, bn),)
+    grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn))
     with torch.cuda.device(x.device):
         _group_gemm_blockwise_kernel[grid](
             x,
@@ -239,6 +279,7 @@ def group_gemm_blockwise_async(
             scale_tile,
             bm,
             bn,
+            _NUM_XCD,
             num_warps=warps,
             num_stages=stages,
         )
