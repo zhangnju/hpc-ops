@@ -623,3 +623,12 @@ def test_fused_sampler_temperature_distribution(dtype):
     # TV distance between empirical freq and true prob should be small.
     tv = 0.5 * (freq - ref_prob).abs().sum(dim=-1)
     assert (tv < 0.1).all(), f"TV distance too large: {tv.tolist()}"
+
+
+@pytest.mark.parametrize("seed", [1, 16, 12345])
+def test_seed_not_specialized(seed):
+    # Triton specializes integer arguments equal to 1; the seed must stay a runtime value.
+    logits = torch.randn(4, 120832, device="cuda")
+    t_temp = hpc.fused_sampler(logits, temperature=0.8, seed=seed)
+    t_topk = hpc.fused_sampler(logits, topk=20, max_topk=32, seed=seed)
+    assert t_temp.shape == t_topk.shape == (4, 1)

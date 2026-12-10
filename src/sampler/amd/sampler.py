@@ -59,7 +59,7 @@ def _temperature_noise(STATE, seed, tile_id, SHARDS: tl.constexpr, BLOCK: tl.con
 
 # Temperature-only path: each tile reduces to its best Gumbel score and token,
 # and _temperature_finish picks across tiles. Equal scores take the lower token.
-@triton.jit
+@triton.jit(do_not_specialize=["seed"])
 def _temperature_kernel(
     X,
     TEMPERATURE,
@@ -175,7 +175,7 @@ def _prepare_kernel(
 
 # Pass two: merge the tiles' candidates, then softmax (policy 1 over the whole
 # vocabulary, policy 2 over the candidates), TopP, Gumbel-max and the penalty bit.
-@triton.jit
+@triton.jit(do_not_specialize=["seed"])
 def _sample_kernel(
     CANDIDATES,
     MAXIMA,
