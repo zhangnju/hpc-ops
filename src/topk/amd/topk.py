@@ -367,7 +367,8 @@ def topk_filtered_async(logits, ke, output, topk, num_valid_rows, workspace):
         candidates = workspace[:pairs_bytes].view(torch.uint64)
         cutoff = workspace[pairs_bytes : pairs_bytes + pool * 4].view(torch.uint32)
         count = workspace[pairs_bytes + pool * 4 : pairs_bytes + pool * 8].view(torch.int32)
-        block = 512
+        # Tuned on MI355 (wave64): wider gather blocks with 8 waves cut N=128K from 157us to 52us.
+        block = 4096
         for row_base in range(0, rows, pool):
             active = min(pool, rows - row_base)
             _sample_cutoff[(active,)](
@@ -396,7 +397,7 @@ def topk_filtered_async(logits, ke, output, topk, num_valid_rows, workspace):
                 topk,
                 capacity,
                 block,
-                num_warps=1,
+                num_warps=8,
             )
             _select_candidates[(active,)](
                 logits,
