@@ -43,26 +43,35 @@ def _locate_tile(
 
 
 @triton.jit
-def _remap_xcd(pid, total, NUM_XCD: tl.constexpr):
-    """Give each XCD a contiguous run of tiles.
+def _remap_xcd(pid, total, NUM_XCD: tl.constexpr, RUN: tl.constexpr):
+    """Keep tiles that share a weight block on one XCD.
 
     Workgroups are dealt round-robin to the XCDs, each with its own L2, so tiles that share a weight
     block would otherwise be spread over all of them and each XCD would fetch the block again.
-    The grid is padded to a multiple of NUM_XCD; the caller drops pid >= total.
+    RUN == 0 gives each XCD one contiguous slab of the tiles (best when the whole grid works).
+    RUN > 0 deals runs of RUN tiles out to the XCDs in turn, which keeps every XCD busy when only
+    part of the grid does any work, as with row or group windows. The grid is padded (to a multiple
+    of NUM_XCD, or NUM_XCD * RUN) and the caller drops tiles past the real total.
     """
     if NUM_XCD > 1:
-        per_xcd = (total + NUM_XCD - 1) // NUM_XCD
-        return (pid % NUM_XCD) * per_xcd + pid // NUM_XCD
+        if RUN == 0:
+            per_xcd = (total + NUM_XCD - 1) // NUM_XCD
+            return (pid % NUM_XCD) * per_xcd + pid // NUM_XCD
+        xcd = pid % NUM_XCD
+        within = pid // NUM_XCD
+        return ((within // RUN) * NUM_XCD + xcd) * RUN + within % RUN
     return pid
 
 
 @triton.jit
-def _tile_coords(pid, MAX_TILES_M: tl.constexpr, TILES_N: tl.constexpr, NUM_XCD: tl.constexpr):
+def _tile_coords(
+    pid, MAX_TILES_M: tl.constexpr, TILES_N: tl.constexpr, NUM_XCD: tl.constexpr, RUN: tl.constexpr
+):
     """Flat program id -> (tile_m, tile_n, in_range); tile_m advances fastest so a group's m-tiles
     run together and share its weight tile. (Visiting n-tiles in blocks was tried: no consistent gain.)
     """
     TOTAL: tl.constexpr = MAX_TILES_M * TILES_N
-    pid = _remap_xcd(pid, TOTAL, NUM_XCD)
+    pid = _remap_xcd(pid, TOTAL, NUM_XCD, RUN)
     return pid % MAX_TILES_M, pid // MAX_TILES_M, pid < TOTAL
 
 
@@ -83,11 +92,14 @@ def _group_gemm_pertensor_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     NUM_XCD: tl.constexpr,
+    XCD_RUN: tl.constexpr,
     G0: tl.constexpr,
     G1: tl.constexpr,
+    R0,
+    R1,
 ):
     tile_m, tile_n, in_range = _tile_coords(
-        tl.program_id(0), MAX_TILES_M, (N + BN - 1) // BN, NUM_XCD
+        tl.program_id(0), MAX_TILES_M, (N + BN - 1) // BN, NUM_XCD, XCD_RUN
     )
     if not in_range:
         return
@@ -95,12 +107,19 @@ def _group_gemm_pertensor_kernel(
     if group >= G1:
         return
     start = tl.load(CU + group).to(tl.int64)
+    # X and Y are windows holding rows [R0, R1); a tile outside the window belongs to another launch.
+    if start + row0 >= R1:
+        return
+    if start + row0 + BM <= R0:
+        return
     rows = row0 + tl.arange(0, BM)
     cols = tile_n * BN + tl.arange(0, BN)
-    row_mask = rows < length
+    abs_rows = start + rows
+    row_mask = (rows < length) & (abs_rows >= R0) & (abs_rows < R1)
+    rel_rows = abs_rows - R0
     col_mask = cols < N
     ks = tl.arange(0, BK)
-    a_ptrs = X + (start + rows[:, None]) * K + ks[None, :]
+    a_ptrs = X + rel_rows[:, None] * K + ks[None, :]
     # W is the window of groups [G0, G1), so the group index is relative to its base.
     b_ptrs = W + (group - G0).to(tl.int64) * N * K + cols[None, :].to(tl.int64) * K + ks[:, None]
     acc = tl.zeros((BM, BN), tl.float32)
@@ -110,7 +129,7 @@ def _group_gemm_pertensor_kernel(
         b = tl.load(b_ptrs + k0, k_mask[:, None] & col_mask[None, :], other=0.0)
         acc = tl.dot(a, b, acc)
     acc = acc * tl.load(YSCALE + group)
-    out = Y + (start + rows[:, None]) * N + cols[None, :]
+    out = Y + rel_rows[:, None] * N + cols[None, :]
     tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
 
 
@@ -135,13 +154,16 @@ def _group_gemm_blockwise_kernel(
     BN: tl.constexpr,
     NUM_XCD: tl.constexpr,
     XS_ROWMAJOR: tl.constexpr,
+    XCD_RUN: tl.constexpr,
     G0: tl.constexpr,
     G1: tl.constexpr,
+    R0,
+    R1,
 ):
     # Scales are per 128 of K (x: per token, w: per 128 of N), so each K step is one scale block.
     BK: tl.constexpr = 128
     tile_m, tile_n, in_range = _tile_coords(
-        tl.program_id(0), MAX_TILES_M, (N + BN - 1) // BN, NUM_XCD
+        tl.program_id(0), MAX_TILES_M, (N + BN - 1) // BN, NUM_XCD, XCD_RUN
     )
     if not in_range:
         return
@@ -151,16 +173,22 @@ def _group_gemm_blockwise_kernel(
     if group >= G1:
         return
     start = tl.load(CU + group).to(tl.int64)
+    if start + row0 >= R1:
+        return
+    if start + row0 + BM <= R0:
+        return
     rows = row0 + tl.arange(0, BM)
     cols = tile_n * BN + tl.arange(0, BN)
-    row_mask = rows < length
+    abs_rows = start + rows
+    row_mask = (rows < length) & (abs_rows >= R0) & (abs_rows < R1)
+    rel_rows = abs_rows - R0
     col_mask = cols < N
     ks = tl.arange(0, BK)
-    a_ptrs = X + (start + rows[:, None]) * K + ks[None, :]
+    a_ptrs = X + rel_rows[:, None] * K + ks[None, :]
     b_ptrs = W + (group - G0).to(tl.int64) * N * K + cols[None, :].to(tl.int64) * K + ks[:, None]
     if XS_ROWMAJOR:
         # x_scale is [rows, K/128] indexed by the absolute row; kb steps by one column.
-        xs_ptrs = XS + (start + rows) * XS_STRIDE
+        xs_ptrs = XS + rel_rows * XS_STRIDE
         xs_kb_stride = 1
     else:
         xs_ptrs = XS + (scale_start + rows).to(tl.int64)
@@ -182,7 +210,7 @@ def _group_gemm_blockwise_kernel(
             xs = tl.load(xs_ptrs + kb * xs_kb_stride, row_mask, other=0.0)
             ws = tl.load(ws_ptrs + kb, col_mask, other=0.0)
             acc += tl.dot(a, b) * xs[:, None] * ws[None, :]
-    out = Y + (start + rows[:, None]) * N + cols[None, :]
+    out = Y + rel_rows[:, None] * N + cols[None, :]
     tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
 
 
@@ -191,9 +219,19 @@ def _group_gemm_blockwise_kernel(
 _CUS_PER_XCD = {"gfx950": 32, "gfx942": 38}
 
 
-def _padded_grid(max_tiles_m, tiles_n, num_xcd):
+_XCD_RUN = int(os.environ.get("HPC_AMD_XCD_RUN", "16"))
+
+
+def _xcd_run(launches):
+    """Tile-run length for the XCD remap: contiguous slabs for a single launch, interleaved runs when
+    the work is split into windows (each launch then has only part of its grid active)."""
+    return _XCD_RUN if launches > 1 else 0
+
+
+def _padded_grid(max_tiles_m, tiles_n, num_xcd, run):
     tiles = max_tiles_m * tiles_n
-    return (triton.cdiv(tiles, num_xcd) * num_xcd,) if num_xcd > 1 else (tiles,)
+    unit = num_xcd * max(1, run)
+    return (triton.cdiv(tiles, unit) * unit,) if num_xcd > 1 else (tiles,)
 
 
 _MAX_BUFFER_BYTES = 2**31 - 1
@@ -227,6 +265,12 @@ def _windowed(tensor):
     if tensor.untyped_storage().size() <= _MAX_BUFFER_BYTES or nbytes > _MAX_BUFFER_BYTES:
         return tensor
     return _Window(tensor)
+
+
+def _row_chunks(rows, bytes_per_row):
+    """Split the rows into windows whose x (or y) slice fits in 2GB; one chunk when they all do."""
+    per_chunk = max(1, _MAX_BUFFER_BYTES // max(1, bytes_per_row))
+    return [(r0, min(rows, r0 + per_chunk)) for r0 in range(0, rows, per_chunk)]
 
 
 def _group_chunks(groups, bytes_per_group):
@@ -266,6 +310,15 @@ def pick_config(num_seq_per_group_avg, groups, n, device_index):
     return bm, 128, 256, 4, 2
 
 
+def _row_windows(x, y, n, k):
+    """Row windows [r0, r1) such that x[r0:r1] and y[r0:r1] each fit in a 2GB buffer range."""
+    rows = x.shape[0]
+    per_row = max(k * x.element_size(), n * y.element_size())
+    if x.untyped_storage().size() <= _MAX_BUFFER_BYTES and y.untyped_storage().size() <= _MAX_BUFFER_BYTES:
+        return [(0, rows)]
+    return _row_chunks(rows, per_row)
+
+
 def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_per_group_avg, y):
     rows, k = x.shape
     groups, n, _ = weight.shape
@@ -275,36 +328,44 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
         num_seq_per_group_avg, groups, n, x.device.index or 0
     )
     num_xcd = _num_xcd(x.device.index or 0)
-    x_arg, y_arg = _windowed(x), _windowed(y)
     with torch.cuda.device(x.device):
-        # Each launch covers the groups whose weights fit in one 2GB window; the others' tiles
-        # (a launch does not know how many rows its groups own) exit immediately.
-        for g0, g1 in _group_chunks(groups, n * k * weight.element_size()):
-            # Sum over groups of cdiv(length, bm) never exceeds cdiv(rows, bm) + groups, so the
-            # grid needs no device-side tile count; programs past the real total exit at once.
-            max_tiles_m = triton.cdiv(rows, bm) + (g1 - g0)
-            grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn), num_xcd)
-            _group_gemm_pertensor_kernel[grid](
-                x_arg,
-                _windowed(weight[g0:g1]),
-                y_arg,
-                seqlens,
-                cu_seqlens,
-                y_scale,
-                n,
-                k,
-                groups,
-                triton.next_power_of_2(groups),
-                max_tiles_m,
-                bm,
-                bn,
-                bk,
-                num_xcd,
-                g0,
-                g1,
-                num_warps=warps,
-                num_stages=stages,
-            )
+        # Windows over the rows (x and y) and over the groups (weights) keep every operand under
+        # 2GB; each launch only computes the tiles inside its row window and group range, the
+        # others exit at once (a launch does not know how many rows its groups own).
+        row_windows = _row_windows(x, y, n, k)
+        group_chunks = _group_chunks(groups, n * k * weight.element_size())
+        run = _xcd_run(len(row_windows) * len(group_chunks))
+        for r0, r1 in row_windows:
+            x_arg, y_arg = _windowed(x[r0:r1]), _windowed(y[r0:r1])
+            for g0, g1 in group_chunks:
+                # Sum over groups of cdiv(length, bm) never exceeds cdiv(rows, bm) + groups, so the
+                # grid needs no device-side tile count; programs past the real total exit at once.
+                max_tiles_m = triton.cdiv(rows, bm) + (g1 - g0)
+                grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn), num_xcd, run)
+                _group_gemm_pertensor_kernel[grid](
+                    x_arg,
+                    _windowed(weight[g0:g1]),
+                    y_arg,
+                    seqlens,
+                    cu_seqlens,
+                    y_scale,
+                    n,
+                    k,
+                    groups,
+                    triton.next_power_of_2(groups),
+                    max_tiles_m,
+                    bm,
+                    bn,
+                    bk,
+                    num_xcd,
+                    run,
+                    g0,
+                    g1,
+                    r0,
+                    r1,
+                    num_warps=warps,
+                    num_stages=stages,
+                )
 
 
 def pick_blockwise_config(num_seq_per_group_avg, groups, n, device_index):
@@ -342,33 +403,43 @@ def group_gemm_blockwise_async(
         num_seq_per_group_avg, groups, n, x.device.index or 0
     )
     num_xcd = _num_xcd(x.device.index or 0)
-    x_arg, y_arg, xs_arg = _windowed(x), _windowed(y), _windowed(x_scale)
     with torch.cuda.device(x.device):
-        for g0, g1 in _group_chunks(groups, n * k * weight.element_size()):
-            max_tiles_m = triton.cdiv(rows, bm) + (g1 - g0)
-            grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn), num_xcd)
-            _group_gemm_blockwise_kernel[grid](
-                x_arg,
-                _windowed(weight[g0:g1]),
-                y_arg,
-                seqlens,
-                cu_seqlens,
-                xs_arg,
-                _windowed(w_scale[g0:g1]),
-                x_scale.shape[1],
-                n,
-                k,
-                w_scale.shape[2],
-                groups,
-                triton.next_power_of_2(groups),
-                max_tiles_m,
-                scale_tile,
-                bm,
-                bn,
-                num_xcd,
-                x_scale_rowmajor,
-                g0,
-                g1,
-                num_warps=warps,
-                num_stages=stages,
-            )
+        row_windows = _row_windows(x, y, n, k)
+        group_chunks = _group_chunks(groups, n * k * weight.element_size())
+        run = _xcd_run(len(row_windows) * len(group_chunks))
+        for r0, r1 in row_windows:
+            x_arg, y_arg = _windowed(x[r0:r1]), _windowed(y[r0:r1])
+            # A row-major x_scale is indexed by row like x, so it follows the window; the
+            # reformatted layout is addressed by its own offsets and is passed whole.
+            xs_arg = _windowed(x_scale[r0:r1]) if x_scale_rowmajor else _windowed(x_scale)
+            for g0, g1 in group_chunks:
+                max_tiles_m = triton.cdiv(rows, bm) + (g1 - g0)
+                grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn), num_xcd, run)
+                _group_gemm_blockwise_kernel[grid](
+                    x_arg,
+                    _windowed(weight[g0:g1]),
+                    y_arg,
+                    seqlens,
+                    cu_seqlens,
+                    xs_arg,
+                    _windowed(w_scale[g0:g1]),
+                    x_scale.shape[1],
+                    n,
+                    k,
+                    w_scale.shape[2],
+                    groups,
+                    triton.next_power_of_2(groups),
+                    max_tiles_m,
+                    scale_tile,
+                    bm,
+                    bn,
+                    num_xcd,
+                    x_scale_rowmajor,
+                    run,
+                    g0,
+                    g1,
+                    r0,
+                    r1,
+                    num_warps=warps,
+                    num_stages=stages,
+                )

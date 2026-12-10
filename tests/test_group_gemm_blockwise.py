@@ -305,3 +305,13 @@ def test_group_gemm_blockwise_weights_over_2gb_are_chunked_and_exact():
     y = hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale, wscale, num_seq_per_group_avg=avg)
     ref = _ref_blockwise(x, w, seq_list, starts, xscale, wscale)
     assert torch.allclose(y.float(), ref.float(), rtol=0.05, atol=1.0)
+
+
+def test_group_gemm_blockwise_activations_over_2gb_are_windowed_and_exact():
+    g, n, k = 30, 256, 8192
+    seq_list = [10_000 + (i % 4) * 90 for i in range(g)]  # ~300K rows: x is ~2.5GB
+    x, w, seqlens, cu, xscale, wscale, starts, avg = _make_blockwise(seq_list, n, k)
+    assert x.untyped_storage().size() > 2**31
+    y = hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale, wscale, num_seq_per_group_avg=avg)
+    ref = _ref_blockwise(x, w, seq_list, starts, xscale, wscale)
+    assert torch.allclose(y.float(), ref.float(), rtol=0.05, atol=1.0)

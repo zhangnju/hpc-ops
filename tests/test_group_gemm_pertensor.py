@@ -188,3 +188,26 @@ def test_group_gemm_weights_over_2gb_are_chunked_and_exact():
         s, e = int(cu[group]), int(cu[group] + seqlens[group])
         if e > s:
             assert allclose(ref[s:e].float(), y[s:e].float(), rtol=0.05, atol=1.0), group
+
+
+@pytest.mark.parametrize(
+    "m,n,k",
+    [
+        (300_000, 512, 8192),  # x is 2.5GB: split into two row windows
+        (150_000, 8192, 1024),  # y is 2.5GB
+    ],
+)
+def test_group_gemm_activations_or_outputs_over_2gb_are_windowed_and_exact(m, n, k):
+    g = 40
+    base = m // g
+    seq_list = [base + (i % 5) * 37 - 70 for i in range(g)]
+    seq_list[-1] += m - sum(seq_list)  # exact total, groups straddle every window boundary
+    x, w, seqlens, cu, scale = _make(seq_list, n, k)
+    y = hpc.group_gemm_pertensor_fp8(x, w, seqlens, cu, scale, num_seq_per_group_avg=base)
+    assert max(x.untyped_storage().size(), y.untyped_storage().size()) > 2**31
+    ref = _ref_by_group(x, w, seqlens, cu, scale)
+    assert allclose(ref.float(), y.float(), rtol=0.05, atol=1.0)
+    # rows on both sides of the first window boundary, where a window bug shows first
+    boundary = (2**31 - 1) // max(k, 2 * n)
+    lo, hi = max(0, boundary - 300), min(m, boundary + 300)
+    assert allclose(ref[lo:hi].float(), y[lo:hi].float(), rtol=0.05, atol=1.0)
