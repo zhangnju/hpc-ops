@@ -119,14 +119,23 @@ def _group_gemm_blockwise_kernel(
     a_ptrs = X + (start + rows[:, None]) * K + ks[None, :]
     b_ptrs = W + group.to(tl.int64) * N * K + cols[None, :].to(tl.int64) * K + ks[:, None]
     xs_ptrs = XS + (scale_start + rows).to(tl.int64)
-    ws_ptrs = WS + (group.to(tl.int64) * (N // 128) + cols // 128) * KP
     acc = tl.zeros((BM, BN), tl.float32)
-    for kb in range(0, K // BK):
-        a = tl.load(a_ptrs + kb * BK, row_mask[:, None], other=0.0)
-        b = tl.load(b_ptrs + kb * BK, col_mask[None, :], other=0.0)
-        xs = tl.load(xs_ptrs + kb * XS_STRIDE, row_mask, other=0.0)
-        ws = tl.load(ws_ptrs + kb, col_mask, other=0.0)
-        acc += tl.dot(a, b) * xs[:, None] * ws[None, :]
+    if BN == 128:
+        # One weight scale per K step: fold it into the per-token scale (a vector multiply).
+        ws_ptr = WS + (group.to(tl.int64) * (N // 128) + tile_n) * KP
+        for kb in range(0, K // BK):
+            a = tl.load(a_ptrs + kb * BK, row_mask[:, None], other=0.0)
+            b = tl.load(b_ptrs + kb * BK, col_mask[None, :], other=0.0)
+            xs = tl.load(xs_ptrs + kb * XS_STRIDE, row_mask, other=0.0)
+            acc += tl.dot(a, b) * (xs * tl.load(ws_ptr + kb))[:, None]
+    else:
+        ws_ptrs = WS + (group.to(tl.int64) * (N // 128) + cols // 128) * KP
+        for kb in range(0, K // BK):
+            a = tl.load(a_ptrs + kb * BK, row_mask[:, None], other=0.0)
+            b = tl.load(b_ptrs + kb * BK, col_mask[None, :], other=0.0)
+            xs = tl.load(xs_ptrs + kb * XS_STRIDE, row_mask, other=0.0)
+            ws = tl.load(ws_ptrs + kb, col_mask, other=0.0)
+            acc += tl.dot(a, b) * xs[:, None] * ws[None, :]
     out = Y + (start + rows[:, None]) * N + cols[None, :]
     tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
 
@@ -184,6 +193,21 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
         )
 
 
+def pick_blockwise_config(num_seq_per_group_avg, groups, n, device_index):
+    """(BM, BN, num_warps, num_stages) for the blockwise kernel on MI355.
+
+    The per-step scaling keeps an extra fp32 tile live, so the 256x256 tile used by the per-tensor
+    kernel spills (G=8,m=2048: 4070us vs 680us with 256x128). Large groups use 256x128 with 8 waves
+    when that still gives three tiles per CU, otherwise 128x128 with 4.
+    """
+    bm = next((size for size in (16, 32, 64) if num_seq_per_group_avg <= size), 128)
+    if num_seq_per_group_avg >= 256:
+        tiles = groups * triton.cdiv(num_seq_per_group_avg, 256) * triton.cdiv(n, 128)
+        if tiles >= 3 * _num_cus(device_index):
+            return 256, 128, 8, 2
+    return bm, 128, 4, 2
+
+
 def group_gemm_blockwise_async(
     x, weight, seqlens, cu_seqlens, x_scale, w_scale, num_seq_per_group_avg, scale_tile, y
 ):
@@ -191,7 +215,9 @@ def group_gemm_blockwise_async(
     groups, n, _ = weight.shape
     if not rows or not groups or not n:
         return
-    bm, bn, _, warps, stages = pick_config(num_seq_per_group_avg, groups, n, x.device.index or 0)
+    bm, bn, warps, stages = pick_blockwise_config(
+        num_seq_per_group_avg, groups, n, x.device.index or 0
+    )
     max_tiles_m = triton.cdiv(rows, bm) + groups
     grid = (max_tiles_m * triton.cdiv(n, bn),)
     with torch.cuda.device(x.device):
