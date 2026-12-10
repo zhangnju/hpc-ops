@@ -14,6 +14,63 @@ P_SCALE = tl.constexpr(256.0)
 
 
 @triton.jit
+def _fp8_step(
+    q, row_scale, q_pos, m_i, l_i, acc, n0, kv_len, block_row, KC, VC, KSCALE,
+    stride_kb, stride_ks, stride_kh, stride_vb, stride_vs, stride_vh,
+    stride_ksc_b, stride_ksc_s, stride_ksc_h, stride_ksc_t,
+    kv_head,
+    DQ: tl.constexpr,
+    DV: tl.constexpr,
+    BS: tl.constexpr,
+    BN: tl.constexpr,
+    K_PER_TOKEN: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    """One KV block of the online softmax; MASKED adds the causal and bounds handling."""
+    offs_n = n0 + tl.arange(0, BN)
+    offs_dq = tl.arange(0, DQ)
+    offs_dv = tl.arange(0, DV)
+    if MASKED:
+        in_range = offs_n < kv_len
+        pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
+    else:
+        pages = tl.load(block_row + offs_n // BS).to(tl.int64)
+    slot = (offs_n % BS).to(tl.int64)
+    k_ptrs = KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :]
+    if MASKED:
+        k_rows = tl.load(k_ptrs, mask=in_range[:, None], other=0.0)
+    else:
+        k_rows = tl.load(k_ptrs)
+    s = tl.dot(q, tl.trans(k_rows)) * row_scale[:, None]
+    if K_PER_TOKEN:
+        # One fp32 per (token, head), stored [block, slot // 32, head, slot % 32].
+        ks_ptrs = KSCALE + pages * stride_ksc_b + (slot // 32) * stride_ksc_s + kv_head * stride_ksc_h + (slot % 32) * stride_ksc_t
+        if MASKED:
+            k_scale = tl.load(ks_ptrs, mask=in_range, other=0.0)
+        else:
+            k_scale = tl.load(ks_ptrs)
+        s = s * k_scale[None, :]
+    if MASKED:
+        visible = (offs_n[None, :] <= q_pos[:, None]) & in_range[None, :]
+        s = tl.where(visible, s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+    else:
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = m_new
+    p = tl.math.exp2(s - m_safe[:, None])
+    alpha = tl.math.exp2(m_i - m_safe)
+    l_i = l_i * alpha + tl.sum(p, 1)
+    v_ptrs = VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :]
+    if MASKED:
+        v = tl.load(v_ptrs, mask=in_range[:, None], other=0.0)
+    else:
+        v = tl.load(v_ptrs)
+    acc = tl.dot((p * P_SCALE).to(tl.float8e4nv), v, acc * alpha[:, None])
+    return m_new, l_i, acc
+
+
+@triton.jit
 def _attn_kvcache_prefill_fp8_kernel(
     Q,
     KC,
@@ -89,7 +146,10 @@ def _attn_kvcache_prefill_fp8_kernel(
     acc = tl.zeros((BM, DV), tl.float32)
     hi = tl.minimum(kv_len, kv_len - q_len + (tile + 1) * BM)
     block_row = BLOCKS + batch.to(tl.int64) * stride_blocks
-    for n0 in range(0, hi, BN):
+    # Keys up to the tile's first row position are visible to all of its rows: those blocks run
+    # without the causal/bounds mask (the bulk of a long sequence). Only the last blocks need it.
+    full_end = (tl.minimum(hi, kv_len - q_len + tile * BM + 1) // BN) * BN
+    for n0 in range(0, full_end, BN):
         # A 128x128 mask block (rows are this program's tile, columns 128 KV positions) that is off
         # is skipped whole: neither its K nor its V is loaded.
         active = True
@@ -98,38 +158,25 @@ def _attn_kvcache_prefill_fp8_kernel(
             flag = tl.load(MASK + batch.to(tl.int64) * stride_mb + head * stride_mh + tile * stride_mr + col, mask=col < MASK_COLS, other=0)
             active = flag != 0
         if active:
-            offs_n = n0 + tl.arange(0, BN)
-            in_range = offs_n < kv_len
-            pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
-            slot = (offs_n % BS).to(tl.int64)
-            k_rows = tl.load(
-                KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :],
-                mask=in_range[:, None],
-                other=0.0,
+            m_i, l_i, acc = _fp8_step(
+                q, row_scale, q_pos, m_i, l_i, acc, n0, kv_len, block_row, KC, VC, KSCALE,
+                stride_kb, stride_ks, stride_kh, stride_vb, stride_vs, stride_vh,
+                stride_ksc_b, stride_ksc_s, stride_ksc_h, stride_ksc_t,
+                kv_head, DQ, DV, BS, BN, K_PER_TOKEN, False,
             )
-            s = tl.dot(q, tl.trans(k_rows)) * row_scale[:, None]
-            if K_PER_TOKEN:
-                # One fp32 per (token, head), stored [block, slot // 32, head, slot % 32].
-                k_scale = tl.load(
-                    KSCALE + pages * stride_ksc_b + (slot // 32) * stride_ksc_s + kv_head * stride_ksc_h + (slot % 32) * stride_ksc_t,
-                    mask=in_range,
-                    other=0.0,
-                )
-                s = s * k_scale[None, :]
-            visible = (offs_n[None, :] <= q_pos[:, None]) & in_range[None, :]
-            s = tl.where(visible, s, float("-inf"))
-            m_new = tl.maximum(m_i, tl.max(s, 1))
-            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            p = tl.math.exp2(s - m_safe[:, None])
-            alpha = tl.math.exp2(m_i - m_safe)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            v = tl.load(
-                VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :],
-                mask=in_range[:, None],
-                other=0.0,
+    for n0 in range(full_end, hi, BN):
+        active = True
+        if HAS_MASK:
+            col = n0 // 128
+            flag = tl.load(MASK + batch.to(tl.int64) * stride_mb + head * stride_mh + tile * stride_mr + col, mask=col < MASK_COLS, other=0)
+            active = flag != 0
+        if active:
+            m_i, l_i, acc = _fp8_step(
+                q, row_scale, q_pos, m_i, l_i, acc, n0, kv_len, block_row, KC, VC, KSCALE,
+                stride_kb, stride_ks, stride_kh, stride_vb, stride_vs, stride_vh,
+                stride_ksc_b, stride_ksc_s, stride_ksc_h, stride_ksc_t,
+                kv_head, DQ, DV, BS, BN, K_PER_TOKEN, True,
             )
-            acc = tl.dot((p * P_SCALE).to(tl.float8e4nv), v, acc * alpha[:, None])
-            m_i = m_new
     if K_PER_TOKEN:
         v_scale = tl.load(VSCALE + kv_head)
     else:
