@@ -7,9 +7,6 @@ SCHEMAS = (
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
     "group_gemm_fp8_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
     "group_gemm_fp8_scatter_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor row_indices, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
-    "stem_oam_prep_paged_kv(Tensor kcache, Tensor vcache, Tensor kscale, Tensor vscale, Tensor kv_indices, Tensor kv_seq_lens, float lambda_mag, int stem_block_size, int stem_stride, int quant_type) -> (Tensor, Tensor)",
-    "stem_oam_prep_varlen_q(Tensor q_fp8, Tensor qscale, Tensor q_seq_lens, Tensor cu_seqlens_q, int stem_block_size, int stem_stride) -> Tensor",
-    "stem_oam_gemm(Tensor qflat, Tensor kflat, Tensor vbias, Tensor q_seq_lens, Tensor kv_seq_lens, int stem_block_size, int stem_stride, bool causal) -> Tensor",
 )
 
 DEFERRED = {
@@ -23,12 +20,6 @@ DEFERRED = {
     "group_gemm_fp8_cp_async": "FP8 data path",
     # TODO(amd): group_gemm_fp8_scatter_cp_async: FP8 data path.
     "group_gemm_fp8_scatter_cp_async": "FP8 data path",
-    # TODO(amd): stem_oam_prep_paged_kv: FP8 data path.
-    "stem_oam_prep_paged_kv": "FP8 data path",
-    # TODO(amd): stem_oam_prep_varlen_q: FP8 data path.
-    "stem_oam_prep_varlen_q": "FP8 data path",
-    # TODO(amd): stem_oam_gemm: matrix-unit kernel.
-    "stem_oam_gemm": "matrix-unit kernel",
 }
 
 
