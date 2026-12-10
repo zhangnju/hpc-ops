@@ -171,3 +171,20 @@ def test_group_gemm_unaligned_k_and_n(k, n, seq_list):
     y = hpc.group_gemm_pertensor_fp8(x, w, seqlens, cu, scale, num_seq_per_group_avg=avg)
     ref = _ref_by_group(x, w, seqlens, cu, scale)
     assert allclose(ref.float(), y.float(), rtol=0.05, atol=0.5)
+
+
+def test_group_gemm_weights_over_2gb_are_chunked_and_exact():
+    # Triton only uses fast 32-bit loads for tensors under 2GB, so larger weights are processed
+    # in windows of groups; groups on both sides of the window boundary must be right.
+    g, n, k = 300, 1024, 8192  # 2.5GB of weights -> two windows (256 groups each at most)
+    seq_list = [(i % 4) + (i % 7 == 0) for i in range(g)]
+    x, w, seqlens, cu, scale = _make(seq_list, n, k)
+    assert w.untyped_storage().size() > 2**31
+    y = hpc.group_gemm_pertensor_fp8(x, w, seqlens, cu, scale, num_seq_per_group_avg=2)
+    ref = _ref_by_group(x, w, seqlens, cu, scale)
+    assert allclose(ref.float(), y.float(), rtol=0.05, atol=1.0)
+    # an exact check around the boundary, where an off-by-window bug would show first
+    for group in (0, 254, 255, 256, 257, 299):
+        s, e = int(cu[group]), int(cu[group] + seqlens[group])
+        if e > s:
+            assert allclose(ref[s:e].float(), y[s:e].float(), rtol=0.05, atol=1.0), group

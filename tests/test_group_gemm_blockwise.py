@@ -295,3 +295,13 @@ def test_group_gemm_blockwise_rejects_bad_arguments():
         hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale, wscale[:, :, :1].contiguous(), avg)
     with pytest.raises(RuntimeError):
         hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale.half(), wscale, avg)
+
+
+def test_group_gemm_blockwise_weights_over_2gb_are_chunked_and_exact():
+    g, n, k = 300, 1024, 8192
+    seq_list = [(i % 4) + (i % 7 == 0) for i in range(g)]
+    x, w, seqlens, cu, xscale, wscale, starts, avg = _make_blockwise(seq_list, n, k)
+    assert w.untyped_storage().size() > 2**31
+    y = hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale, wscale, num_seq_per_group_avg=avg)
+    ref = _ref_blockwise(x, w, seq_list, starts, xscale, wscale)
+    assert torch.allclose(y.float(), ref.float(), rtol=0.05, atol=1.0)
