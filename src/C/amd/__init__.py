@@ -20,6 +20,7 @@ from .activation import entry as activation
 from .attention import entry as attention
 from .fuse_moe import entry as moe
 from .gemm import entry as gemm
+from .communicator import allreduce as allreduce_ops
 from .group_gemm import entry as group_gemm
 from .iHC import entry as ihc
 from .normalization import entry as normalization
@@ -37,7 +38,7 @@ _library = torch.library.Library("hpc", "FRAGMENT")
 
 
 def register():
-    for entry in (activation, attention, normalization, gemm, moe, group_gemm, ihc, rope, sampler, stem, topk, unsupported):
+    for entry in (activation, attention, normalization, gemm, allreduce_ops, moe, group_gemm, ihc, rope, sampler, stem, topk, unsupported):
         entry.register(_library)
     _library.define("version() -> str")
     _library.impl("version", lambda: version, "CompositeExplicitAutograd")

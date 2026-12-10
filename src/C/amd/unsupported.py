@@ -2,18 +2,12 @@
 # Copyright 2026, The FlagOS Contributors.
 
 SCHEMAS = (
-    "fuse_allreduce_rmsnorm_high_throughput(Tensor input, Tensor mc_input, Tensor in_residual, Tensor weight, Tensor signal, int rank, int world_size, int num_max_blocks, float rms_norm_eps, Tensor output, Tensor mc_output, Tensor out_residual) -> ()",
-    "fuse_allreduce_rmsnorm_low_latency(Tensor input_x, Tensor multicast_x, Tensor data_buffer_ptrs, Tensor! multinode_x, Tensor buffer_flags, int world_size, int rank, bool rmsnorm_fusion, bool launch_with_pdl, bool use_two_shot, Tensor! output_x, Tensor! residual_out, Tensor residual_in, Tensor weight_gamma, float rms_norm_eps) -> ()",
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
     "group_gemm_fp8_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
     "group_gemm_fp8_scatter_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor row_indices, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
 )
 
 DEFERRED = {
-    # TODO(amd): fuse_allreduce_rmsnorm_high_throughput: communication kernel not yet implemented.
-    "fuse_allreduce_rmsnorm_high_throughput": "communication kernel not yet implemented",
-    # TODO(amd): fuse_allreduce_rmsnorm_low_latency: communication kernel not yet implemented.
-    "fuse_allreduce_rmsnorm_low_latency": "communication kernel not yet implemented",
     # TODO(amd): fuse_moe_mxfp8: MXFP8 data path.
     "fuse_moe_mxfp8": "MXFP8 data path",
     # TODO(amd): group_gemm_fp8_cp_async: FP8 data path.
