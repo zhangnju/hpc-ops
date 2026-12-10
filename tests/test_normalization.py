@@ -64,3 +64,44 @@ def test_fused_rmsnorm_with_scale(batch_size, hidden_states, scale, is_moe):
     assert allclose(gt_fp32, y_fp32)
     assert allclose(gt_2, y_fp8_2.to(torch.bfloat16), atol=0.15, rtol=0.0125)
     assert allclose(gt, y_fp8.to(torch.bfloat16), atol=0.15, rtol=0.0125)
+
+
+@pytest.mark.parametrize("hidden", [1, 7, 64, 1000, 2048, 7168, 8000, 16384])
+@pytest.mark.parametrize("rows", [0, 1, 33])
+@pytest.mark.parametrize("is_moe", [False, True])
+def test_rmsnorm_with_scale_any_hidden_size_and_rows(hidden, rows, is_moe):
+    torch.manual_seed(hidden)
+    x = torch.randn(rows, hidden, dtype=torch.bfloat16, device="cuda")
+    w = torch.rand(hidden, dtype=torch.bfloat16, device="cuda") + 0.5
+    scale = torch.tensor([0.7, 1.9] if is_moe else [0.7], dtype=torch.float32, device="cuda")
+    out = hpc.normalization.fused_rmsnorm_with_scale(x, w, scale=scale, eps=1e-5, is_moe=is_moe)
+    ref = reference_torch_rmsnorm(x, w, 1e-5)
+    first = out[1] if is_moe else out
+    assert first.shape == (rows, hidden) and first.dtype == torch.float8_e4m3fn
+    expect = (ref / scale[0]).clamp(-448, 448).to(torch.float8_e4m3fn)
+    assert torch.allclose(first.float(), expect.float(), atol=0.2, rtol=0.07)
+    if is_moe:
+        assert torch.allclose(out[0], ref, atol=1e-3, rtol=1e-3)
+        expect2 = (ref / scale[1]).clamp(-448, 448).to(torch.float8_e4m3fn)
+        assert torch.allclose(out[2].float(), expect2.float(), atol=0.2, rtol=0.07)
+
+
+def test_rmsnorm_with_scale_saturates_and_accepts_row_vector_weight():
+    x = torch.full((4, 256), 3.0, dtype=torch.bfloat16, device="cuda")
+    w = torch.full((1, 256), 4.0, dtype=torch.bfloat16, device="cuda")  # [1, hidden] like the tests
+    out = hpc.normalization.fused_rmsnorm_with_scale(x, w, scale=torch.tensor([0.001], device="cuda"), eps=1e-6)
+    assert torch.isfinite(out.float()).all() and float(out.float().max()) == 448.0
+
+
+def test_rmsnorm_with_scale_rejects_bad_arguments():
+    x = torch.randn(4, 128, dtype=torch.bfloat16, device="cuda")
+    w = torch.rand(128, dtype=torch.bfloat16, device="cuda")
+    one, two = torch.ones(1, device="cuda"), torch.ones(2, device="cuda")
+    with pytest.raises(RuntimeError):
+        hpc.normalization.fused_rmsnorm_with_scale(x.float(), w, scale=one)
+    with pytest.raises(RuntimeError):
+        hpc.normalization.fused_rmsnorm_with_scale(x, w[:64].contiguous(), scale=one)
+    with pytest.raises(RuntimeError):
+        hpc.normalization.fused_rmsnorm_with_scale(x, w, scale=two)  # two scales need is_moe
+    with pytest.raises(RuntimeError):
+        hpc.normalization.fused_rmsnorm_with_scale(x, w, scale=one, is_moe=True)

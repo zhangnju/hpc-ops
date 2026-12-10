@@ -21,6 +21,7 @@ from .attention import entry as attention
 from .fuse_moe import entry as moe
 from .group_gemm import entry as group_gemm
 from .iHC import entry as ihc
+from .normalization import entry as normalization
 from .rope import entry as rope
 from .sampler import entry as sampler
 from .stem import entry as stem
@@ -35,7 +36,7 @@ _library = torch.library.Library("hpc", "FRAGMENT")
 
 
 def register():
-    for entry in (activation, attention, moe, group_gemm, ihc, rope, sampler, stem, topk, unsupported):
+    for entry in (activation, attention, normalization, moe, group_gemm, ihc, rope, sampler, stem, topk, unsupported):
         entry.register(_library)
     _library.define("version() -> str")
     _library.impl("version", lambda: version, "CompositeExplicitAutograd")

@@ -9,7 +9,6 @@ SCHEMAS = (
     "gated_mla_gemm(Tensor x, Tensor w, Tensor x2) -> Tensor",
     "group_gemm_fp8_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
     "group_gemm_fp8_scatter_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor row_indices, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
-    "fused_rmsnorm_with_scale(Tensor input, Tensor weight, Tensor scale, float eps, bool is_moe) -> (Tensor, Tensor, Tensor)",
     "rope_norm_store_kv_fp8(Tensor! kcache, Tensor! vcache, Tensor qkv, Tensor cos_sin, Tensor num_seqlen_per_req, Tensor q_index, Tensor kvcache_indices, bool is_prefill, Tensor k_scale, Tensor v_scale, int quant_policy, int max_seqlens, float? upper_max, Tensor? q_scale_inv, Tensor? q_norm_weight, Tensor? k_norm_weight, Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0) -> (Tensor, Tensor, Tensor)",
     "stem_oam_prep_paged_kv(Tensor kcache, Tensor vcache, Tensor kscale, Tensor vscale, Tensor kv_indices, Tensor kv_seq_lens, float lambda_mag, int stem_block_size, int stem_stride, int quant_type) -> (Tensor, Tensor)",
     "stem_oam_prep_varlen_q(Tensor q_fp8, Tensor qscale, Tensor q_seq_lens, Tensor cu_seqlens_q, int stem_block_size, int stem_stride) -> Tensor",
@@ -31,8 +30,6 @@ DEFERRED = {
     "group_gemm_fp8_cp_async": "FP8 data path",
     # TODO(amd): group_gemm_fp8_scatter_cp_async: FP8 data path.
     "group_gemm_fp8_scatter_cp_async": "FP8 data path",
-    # TODO(amd): fused_rmsnorm_with_scale: FP8 data path.
-    "fused_rmsnorm_with_scale": "FP8 data path",
     # TODO(amd): rope_norm_store_kv_fp8: FP8 data path.
     "rope_norm_store_kv_fp8": "FP8 data path",
     # TODO(amd): stem_oam_prep_paged_kv: FP8 data path.
