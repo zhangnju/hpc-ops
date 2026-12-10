@@ -7,7 +7,7 @@ from hpc._amd.utils.validation import check_bf16, check_tensor, require
 
 from hpc._amd.group_gemm.reformat import get_reformat_tile_size
 
-from .fuse_moe import fuse_moe_pertensor_async
+from .fuse_moe import fuse_moe_blockwise_async, fuse_moe_pertensor_async
 from .gather import gather_rows_async, route_tokens
 from .reduce import reduce_async
 
@@ -19,6 +19,12 @@ _FUSE_MOE_SCHEMA = (
     "Tensor ? output) -> (Tensor)"
 )
 
+_FUSE_MOE_BLOCKWISE_SCHEMA = (
+    "{name}(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, "
+    "Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, "
+    "Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)"
+)
+
 SCHEMAS = (
     "reduce(Tensor x, Tensor topk_pos, Tensor topk_scale, Tensor ? shared_output) -> (Tensor)",
     "count_and_gather(Tensor x, Tensor topk_ids, int num_expert, int rank_ep, int "
@@ -26,6 +32,8 @@ SCHEMAS = (
     "Tensor, Tensor, Tensor, Tensor)",
     _FUSE_MOE_SCHEMA.format(name="fuse_moe"),
     _FUSE_MOE_SCHEMA.format(name="fuse_moe_pertensor_fp8"),
+    _FUSE_MOE_BLOCKWISE_SCHEMA.format(name="fuse_moe_blockwise"),
+    _FUSE_MOE_BLOCKWISE_SCHEMA.format(name="fuse_moe_blockwise_fp8"),
 )
 
 
@@ -172,12 +180,94 @@ def fuse_moe(
     return output
 
 
+def fuse_moe_blockwise(
+    x,
+    x_scale,
+    gate_up_weight,
+    gate_up_weight_scale,
+    down_weight,
+    down_weight_scale,
+    topk_ids,
+    topk_scale,
+    shared_output,
+    rank_ep,
+    num_expert_total,
+    output=None,
+):
+    """Routed FP8 MoE FFN with blockwise scales (see hpc.fuse_moe_blockwise)."""
+    fp8 = torch.float8_e4m3fn
+    require(
+        x.dtype == fp8 and gate_up_weight.dtype == fp8 and down_weight.dtype == fp8,
+        "x, gate_up_weight and down_weight dtype must be fp8_e4m3",
+    )
+    check_tensor(x, x, fp8, "x")
+    check_tensor(gate_up_weight, x, fp8, "gate_up_weight")
+    check_tensor(down_weight, x, fp8, "down_weight")
+    check_tensor(topk_ids, x, torch.int32, "topk_ids")
+    check_tensor(topk_scale, x, torch.float32, "topk_scale")
+    check_tensor(x_scale, x, torch.float32, "x_scale")
+    check_tensor(gate_up_weight_scale, x, torch.float32, "gate_up_weight_scale")
+    check_tensor(down_weight_scale, x, torch.float32, "down_weight_scale")
+    require(x.ndim == 2 and topk_ids.ndim == 2, "expected x [N,D] and topk_ids [N,topk]")
+    require(
+        topk_ids.shape == topk_scale.shape and x.shape[0] == topk_ids.shape[0],
+        "x, topk_ids and topk_scale must share num_seq (and topk_ids/topk_scale num_topk)",
+    )
+    require(gate_up_weight.ndim == 3 and down_weight.ndim == 3, "weights must be 3-D")
+    num_seq, hidden = x.shape
+    num_expert, gate_up_width, _ = gate_up_weight.shape
+    require(x.shape[1] == gate_up_weight.shape[2], "x and weight must share the same k")
+    require(down_weight.shape[0] == num_expert, "weights must share the same num_expert")
+    require(num_expert_total > 0, "num_expert_total must be positive")
+    require(topk_ids.shape[1] <= 128, "num_topk must be <= 128")
+    require(num_expert <= 512, "num_expert_local must be <= 512")
+    require(hidden % 128 == 0 and gate_up_width % 256 == 0, "sizes must be multiples of 128")
+    inter = gate_up_width // 2
+    require(down_weight.shape == (num_expert, hidden, inter), "down_weight must be [E, D, I]")
+    require(x_scale.shape == (num_seq, hidden // 128), "x_scale must be per 128 blockwise quant")
+    pad = lambda k: (k // 128 + 3) // 4 * 4  # noqa: E731
+    require(
+        gate_up_weight_scale.shape == (num_expert, gate_up_width // 128, pad(hidden)),
+        "gate_up_weight_scale must be [E, 2I/128, pad4(D/128)]",
+    )
+    require(
+        down_weight_scale.shape == (num_expert, hidden // 128, pad(inter)),
+        "down_weight_scale must be [E, D/128, pad4(I/128)]",
+    )
+    if shared_output is not None:
+        check_bf16(shared_output, x, "shared_output")
+        require(shared_output.shape == (num_seq, hidden), "shared_output shape must match x")
+    if output is None:
+        output = torch.empty((num_seq, hidden), device=x.device, dtype=torch.bfloat16)
+    else:
+        check_bf16(output, x, "output")
+        require(output.shape == (num_seq, hidden), "output shape must be [num_seq, hidden_size]")
+    if num_seq:
+        fuse_moe_blockwise_async(
+            x,
+            x_scale,
+            gate_up_weight,
+            gate_up_weight_scale,
+            down_weight,
+            down_weight_scale,
+            topk_ids,
+            topk_scale,
+            shared_output,
+            rank_ep,
+            num_expert_total,
+            output,
+        )
+    return output
+
+
 def register(library):
     implementations = {
         "reduce": reduce,
         "count_and_gather": count_and_gather,
         "fuse_moe": fuse_moe,
         "fuse_moe_pertensor_fp8": fuse_moe,
+        "fuse_moe_blockwise": fuse_moe_blockwise,
+        "fuse_moe_blockwise_fp8": fuse_moe_blockwise,
     }
     for schema in SCHEMAS:
         library.define(schema)
@@ -185,4 +275,4 @@ def register(library):
         library.impl(name, implementations[name], "CUDA")
 
 
-# TODO(amd): the blockwise and MXFP8 fused MoE entries are not implemented yet.
+# TODO(amd): the MXFP8 fused MoE entry is not implemented yet.

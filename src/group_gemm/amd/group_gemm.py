@@ -128,6 +128,7 @@ def _group_gemm_blockwise_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     NUM_XCD: tl.constexpr,
+    XS_ROWMAJOR: tl.constexpr,
 ):
     # Scales are per 128 of K (x: per token, w: per 128 of N), so each K step is one scale block.
     BK: tl.constexpr = 128
@@ -149,7 +150,13 @@ def _group_gemm_blockwise_kernel(
     ks = tl.arange(0, BK)
     a_ptrs = X + (start + rows[:, None]) * K + ks[None, :]
     b_ptrs = W + group.to(tl.int64) * N * K + cols[None, :].to(tl.int64) * K + ks[:, None]
-    xs_ptrs = XS + (scale_start + rows).to(tl.int64)
+    if XS_ROWMAJOR:
+        # x_scale is [rows, K/128] indexed by the absolute row; kb steps by one column.
+        xs_ptrs = XS + (start + rows) * XS_STRIDE
+        xs_kb_stride = 1
+    else:
+        xs_ptrs = XS + (scale_start + rows).to(tl.int64)
+        xs_kb_stride = XS_STRIDE
     acc = tl.zeros((BM, BN), tl.float32)
     if BN == 128:
         # One weight scale per K step: fold it into the per-token scale (a vector multiply).
@@ -157,14 +164,14 @@ def _group_gemm_blockwise_kernel(
         for kb in range(0, K // BK):
             a = tl.load(a_ptrs + kb * BK, row_mask[:, None], other=0.0)
             b = tl.load(b_ptrs + kb * BK, col_mask[None, :], other=0.0)
-            xs = tl.load(xs_ptrs + kb * XS_STRIDE, row_mask, other=0.0)
+            xs = tl.load(xs_ptrs + kb * xs_kb_stride, row_mask, other=0.0)
             acc += tl.dot(a, b) * (xs * tl.load(ws_ptr + kb))[:, None]
     else:
         ws_ptrs = WS + (group.to(tl.int64) * (N // 128) + cols // 128) * KP
         for kb in range(0, K // BK):
             a = tl.load(a_ptrs + kb * BK, row_mask[:, None], other=0.0)
             b = tl.load(b_ptrs + kb * BK, col_mask[None, :], other=0.0)
-            xs = tl.load(xs_ptrs + kb * XS_STRIDE, row_mask, other=0.0)
+            xs = tl.load(xs_ptrs + kb * xs_kb_stride, row_mask, other=0.0)
             ws = tl.load(ws_ptrs + kb, col_mask, other=0.0)
             acc += tl.dot(a, b) * xs[:, None] * ws[None, :]
     out = Y + (start + rows[:, None]) * N + cols[None, :]
@@ -263,7 +270,16 @@ def pick_blockwise_config(num_seq_per_group_avg, groups, n, device_index):
 
 
 def group_gemm_blockwise_async(
-    x, weight, seqlens, cu_seqlens, x_scale, w_scale, num_seq_per_group_avg, scale_tile, y
+    x,
+    weight,
+    seqlens,
+    cu_seqlens,
+    x_scale,
+    w_scale,
+    num_seq_per_group_avg,
+    scale_tile,
+    y,
+    x_scale_rowmajor=False,
 ):
     rows, k = x.shape
     groups, n, _ = weight.shape
@@ -295,6 +311,7 @@ def group_gemm_blockwise_async(
             bm,
             bn,
             num_xcd,
+            x_scale_rowmajor,
             num_warps=warps,
             num_stages=stages,
         )

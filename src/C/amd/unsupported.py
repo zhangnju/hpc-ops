@@ -11,8 +11,6 @@ SCHEMAS = (
     "attention_decode_bf16(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, Tensor num_seq_kvcache, int mtp, bool new_kv_included, bool use_splitk, Tensor? task_map, Tensor? split_flag, Tensor? output) -> (Tensor)",
     "attention_decode_fp8(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, Tensor num_seq_kvcache, Tensor qscale, Tensor kscale, Tensor vscale, int mtp, bool new_kv_included, int quant_type, bool use_splitk, Tensor? task_map, Tensor? split_flag, Tensor? output) -> (Tensor)",
     "assign_attention_decode_task(Tensor num_seq_kvcache, int num_head_kv, int num_seq_q, bool new_kv_included, int min_process_len, Tensor? task_map) -> (Tensor)",
-    "fuse_moe_blockwise(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)",
-    "fuse_moe_blockwise_fp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor ? shared_output, int rank_ep, int num_expert_total, Tensor ? output) -> (Tensor)",
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
     "gemm_bf16xfp32(Tensor x, Tensor w_high, Tensor w_low, float scale, bool use_fp32_output, bool use_splitk, Tensor? split_flag) -> (Tensor)",
     "gated_mla_gemm(Tensor x, Tensor w, Tensor x2) -> Tensor",
@@ -44,12 +42,8 @@ DEFERRED = {
     "attention_decode_fp8": "FP8 data path",
     # TODO(amd): assign_attention_decode_task: kernel not yet ported to Triton.
     "assign_attention_decode_task": "kernel not yet ported to Triton",
-    # TODO(amd): fuse_moe_blockwise: FP8 data path.
-    "fuse_moe_blockwise": "FP8 data path",
     # TODO(amd): fuse_moe_mxfp8: MXFP8 data path.
     "fuse_moe_mxfp8": "MXFP8 data path",
-    # TODO(amd): fuse_moe_blockwise_fp8: FP8 data path.
-    "fuse_moe_blockwise_fp8": "FP8 data path",
     # TODO(amd): gemm_bf16xfp32: matrix-unit kernel.
     "gemm_bf16xfp32": "matrix-unit kernel",
     # TODO(amd): gated_mla_gemm: matrix-unit kernel.

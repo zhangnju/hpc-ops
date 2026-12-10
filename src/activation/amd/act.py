@@ -54,14 +54,21 @@ def _act_mul_blockwise_quant_kernel(
     OUT,
     OUT_SCALE,
     X,
+    VALID_ROWS,
     NUM_PER_EXPERT,
     CAPACITY,
     INTER: tl.constexpr,
     BLOCK: tl.constexpr,
+    HAS_VALID_ROWS: tl.constexpr,
+    MASKED: tl.constexpr,
 ):
     row = tl.program_id(0)
-    if row % CAPACITY >= tl.load(NUM_PER_EXPERT + row // CAPACITY):
-        return
+    if HAS_VALID_ROWS:
+        if row >= tl.load(VALID_ROWS):
+            return
+    if MASKED:
+        if row % CAPACITY >= tl.load(NUM_PER_EXPERT + row // CAPACITY):
+            return
     groups: tl.constexpr = BLOCK // 128
     cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < INTER
@@ -142,11 +149,23 @@ def masked_act_mul_and_blockwise_quant_async(out, out_scale, x, num_per_expert):
     if not rows or not inter:
         return
     capacity = rows // num_per_expert.numel()
-    block = min(1024, triton.next_power_of_2(inter))
-    block = max(block, 128)
+    block = max(min(1024, triton.next_power_of_2(inter)), 128)
     with torch.cuda.device(x.device):
         _act_mul_blockwise_quant_kernel[(rows, triton.cdiv(inter, block))](
-            out, out_scale, x, num_per_expert, capacity, inter, block, num_warps=4
+            out, out_scale, x, None, num_per_expert, capacity, inter, block, False, True, num_warps=4
+        )
+
+
+def act_mul_and_blockwise_quant_async(out, out_scale, x, valid_rows):
+    """SwiGLU + per-128 FP8 quantization of the first valid_rows[0] rows (device scalar)."""
+    rows, width = x.shape
+    inter = width // 2
+    if not rows or not inter:
+        return
+    block = max(min(1024, triton.next_power_of_2(inter)), 128)
+    with torch.cuda.device(x.device):
+        _act_mul_blockwise_quant_kernel[(rows, triton.cdiv(inter, block))](
+            out, out_scale, x, valid_rows, None, 1, inter, block, True, False, num_warps=4
         )
 
 
