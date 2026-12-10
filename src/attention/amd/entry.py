@@ -6,6 +6,7 @@ import torch
 from hpc._amd.utils.validation import check_tensor, require
 
 from .decode import attention_decode_async
+from .decode_fp8 import attention_decode_fp8_async
 from .prefill import attention_kvcache_prefill_async, attention_prefill_async
 from .prefill_fp8 import attention_kvcache_prefill_fp8_async
 
@@ -21,6 +22,10 @@ SCHEMAS = (
     "Tensor num_seq_kvcache, int max_seqlens_q, int quant_type, Tensor? output) -> (Tensor)",
     "attention_decode_bf16(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, "
     "Tensor num_seq_kvcache, int mtp, bool new_kv_included, bool use_splitk, Tensor? task_map, "
+    "Tensor? split_flag, Tensor? output) -> (Tensor)",
+    "attention_decode_fp8(Tensor q, Tensor! kcache, Tensor! vcache, Tensor block_ids, "
+    "Tensor num_seq_kvcache, Tensor qscale, Tensor kscale, Tensor vscale, int mtp, "
+    "bool new_kv_included, int quant_type, bool use_splitk, Tensor? task_map, "
     "Tensor? split_flag, Tensor? output) -> (Tensor)",
     "assign_attention_decode_task(Tensor num_seq_kvcache, int num_head_kv, int num_seq_q, "
     "bool new_kv_included, int min_process_len, Tensor? task_map) -> (Tensor)",
@@ -163,6 +168,79 @@ def attention_decode_bf16(
     return output
 
 
+def attention_decode_fp8(
+    q,
+    kcache,
+    vcache,
+    block_ids,
+    num_seq_kvcache,
+    qscale,
+    kscale,
+    vscale,
+    mtp,
+    new_kv_included,
+    quant_type,
+    use_splitk,
+    task_map=None,
+    split_flag=None,
+    output=None,
+):
+    """FP8 decode over the paged cache; same positions and masking as attention_decode_bf16.
+
+    quant_type 1: q per (request, head), k and v per tensor. quant_type 0: q as above, k per token
+    with the fp32 scales given as a float8 byte view of the rows stored after the token rows
+    (4*BS bytes per head), v per head.
+    """
+    fp8 = torch.float8_e4m3fn
+    check_tensor(q, q, fp8, "q")
+    check_tensor(block_ids, q, torch.int32, "block_ids")
+    check_tensor(num_seq_kvcache, q, torch.int32, "num_seq_kvcache")
+    check_tensor(qscale, q, torch.float32, "qscale", contiguous=False)
+    check_tensor(vscale, q, torch.float32, "vscale")
+    for name, cache in (("kcache", kcache), ("vcache", vcache)):
+        require(cache.is_cuda and cache.device == q.device, f"{name} must be on the same GPU as q")
+        require(cache.dtype == fp8, f"{name} must be float8_e4m3fn")
+        require(cache.ndim == 4, f"{name} must be [num_blocks, block_size, num_head_kv, dim]")
+        require(cache.stride(3) == 1, f"{name} must be contiguous along the head dimension")
+    require(quant_type in (_QUANT_K_PER_TOKEN, _QUANT_K_PER_TENSOR), "unsupported quant_type")
+    require(mtp >= 0, "mtp must be non-negative")
+    require(q.ndim == 3, "q must be [num_batch * (mtp + 1), num_head_q, dim_qk]")
+    total, hq, dq = q.shape
+    hkv = kcache.shape[2]
+    dv = vcache.shape[3]
+    require(kcache.shape[3] == dq and vcache.shape[2] == hkv, "caches must match q")
+    require(hkv > 0 and hq % hkv == 0, "num_head_q must be a multiple of num_head_kv")
+    require(_is_pow2(dq) and _is_pow2(dv) and 32 <= dq <= 256 and 32 <= dv <= 256, "head dims must be powers of two in [32, 256]")
+    batch = num_seq_kvcache.numel()
+    require(total == batch * (mtp + 1), "q must have num_batch * (mtp + 1) rows")
+    require(block_ids.ndim == 2 and block_ids.shape[0] == batch and block_ids.stride(1) == 1, "block_ids must be [num_batch, max_blocks]")
+    require(qscale.ndim == 2 and qscale.shape[0] >= batch and qscale.shape[1] == hq and qscale.stride(1) == 1, "qscale must be [num_batch, num_head_q]")
+    k_per_token = quant_type == _QUANT_K_PER_TOKEN
+    block_size = kcache.shape[1]
+    if k_per_token:
+        require(vscale.numel() == hkv, "vscale must have one element per kv head")
+        # The fp32 key scales arrive as a float8 byte view of the rows kept after the token rows.
+        require(kscale.is_cuda and kscale.device == q.device and kscale.dtype == torch.float8_e4m3fn, "kscale must be the float8 byte view of the per-token scales")
+        require(kscale.ndim == 4 and kscale.shape[2] == hkv and kscale.shape[3] == dq, "kscale must be [num_blocks, 4*block_size/dim, num_head_kv, dim]")
+        require(kscale.shape[1] * dq == 4 * block_size and kscale.shape[0] >= kcache.shape[0], "kscale must hold 4 bytes per cached token")
+        require(kscale.stride(3) == 1, "kscale must be contiguous along its last dimension")
+        kscale_arg = kscale
+    else:
+        require(kscale.dtype == torch.float32 and kscale.numel() == 1 and kscale.is_cuda, "kscale must hold one float32")
+        require(vscale.numel() == 1, "vscale must hold one element")
+        kscale_arg = kscale
+    if output is None:
+        output = torch.empty((total, hq, dv), device=q.device, dtype=torch.bfloat16)
+    else:
+        check_tensor(output, q, torch.bfloat16, "output")
+        require(output.shape == (total, hq, dv), "output must be [num_batch * (mtp + 1), num_head_q, dim_v]")
+    attention_decode_fp8_async(
+        q, kcache, vcache, block_size, qscale, kscale_arg, vscale, block_ids, num_seq_kvcache,
+        int(mtp), bool(new_kv_included), bool(use_splitk), k_per_token, output,
+    )
+    return output
+
+
 def assign_attention_decode_task(
     num_seq_kvcache, num_head_kv, num_seq_q, new_kv_included, min_process_len, task_map=None
 ):
@@ -283,6 +361,7 @@ def register(library):
         "attention_with_kvcache_prefill_bf16": attention_with_kvcache_prefill_bf16,
         "attention_with_kvcache_prefill_fp8": attention_with_kvcache_prefill_fp8,
         "attention_decode_bf16": attention_decode_bf16,
+        "attention_decode_fp8": attention_decode_fp8,
         "assign_attention_decode_task": assign_attention_decode_task,
     }
     for schema in SCHEMAS:

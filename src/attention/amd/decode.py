@@ -107,6 +107,7 @@ def _decode_combine_kernel(
     KV_LENS,
     O,
     EXTRA,
+    VSCALE,
     HQ: tl.constexpr,
     HKV: tl.constexpr,
     DV: tl.constexpr,
@@ -114,6 +115,7 @@ def _decode_combine_kernel(
     BM: tl.constexpr,
     CHUNK: tl.constexpr,
     SPLITS: tl.constexpr,
+    V_MODE: tl.constexpr,
 ):
     kv_head = tl.program_id(0)
     batch = tl.program_id(1)
@@ -138,6 +140,10 @@ def _decode_combine_kernel(
         acc = acc * w_old[:, None] + a_s * w_new[:, None]
         m_run = m_new
     out = acc / tl.where(l_run > 0, l_run, 1.0)[:, None]
+    if V_MODE == 1:  # FP8 values, one scale for the tensor; P was scaled by 256 before quantizing
+        out = out * (tl.load(VSCALE) / 256.0)
+    elif V_MODE == 2:  # one scale per kv head
+        out = out * (tl.load(VSCALE + kv_head) / 256.0)
     group = rows // NTOK
     token = rows % NTOK
     head = kv_head * G + group
@@ -231,6 +237,7 @@ def attention_decode_async(
             num_seq_kvcache,
             out,
             extra,
+            None,
             hq,
             hkv,
             dv,
@@ -238,5 +245,6 @@ def attention_decode_async(
             bm,
             chunk,
             splits,
+            0,
             num_warps=4,
         )
