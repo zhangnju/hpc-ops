@@ -221,3 +221,77 @@ def test_deepep_input_fromat_group_gemm_blockwise_fp8(num_group, actual_m, m, n,
     assert valid_gt.dtype == valid_my.dtype
     assert valid_gt.shape == valid_my.shape
     assert allclose(valid_gt.to(torch.float), valid_my.to(torch.float), rtol=0.01, atol=0.05)
+
+
+def _tile_for(avg):
+    return next((size for size in (8, 16, 32, 48) if avg <= size), 64)
+
+
+def _make_blockwise(seq_list, n, k, seed=11):
+    """Inputs with x_scale in the reformat_x_scale layout (groups start at aligned running sums)."""
+    torch.manual_seed(seed)
+    g = len(seq_list)
+    avg = max(1, sum(seq_list) // g)
+    tile = _tile_for(avg)
+    seqlens = torch.tensor(seq_list, dtype=torch.int32, device="cuda")
+    cu = torch.cumsum(torch.cat([torch.zeros(1, dtype=torch.int32, device="cuda"), seqlens]), 0).to(
+        torch.int32
+    )
+    total = sum(seq_list)
+    starts, run = [], 0
+    for length in seq_list:
+        starts.append(run)
+        run += (length + tile - 1) // tile * tile
+    m_pad = max(run, 1)
+    x = (torch.randn((total, k), device="cuda") / 4).to(torch.float8_e4m3fn)
+    w = (torch.randn((g, n, k), device="cuda") / 4).to(torch.float8_e4m3fn)
+    xscale = torch.rand((k // 128, m_pad), device="cuda") + 0.5
+    kp = (k // 128 + 3) // 4 * 4
+    wscale = torch.rand((g, n // 128, kp), device="cuda") + 0.5
+    return x, w, seqlens, cu, xscale, wscale, starts, avg
+
+
+def _ref_blockwise(x, w, seq_list, starts, xscale, wscale):
+    n, k = w.shape[1], w.shape[2]
+    y = torch.zeros((x.shape[0], n), dtype=torch.bfloat16, device="cuda")
+    row = 0
+    for gi, length in enumerate(seq_list):
+        if length:
+            xs = xscale[:, starts[gi] : starts[gi] + length].repeat_interleave(128, 0).t()  # [len,K]
+            ws = wscale[gi, :, : k // 128].repeat_interleave(128, 0).repeat_interleave(128, 1)  # [N,K]
+            xd = x[row : row + length].float() * xs
+            wd = w[gi].float() * ws
+            y[row : row + length] = (xd @ wd.t()).to(torch.bfloat16)
+        row += length
+    return y
+
+
+@pytest.mark.parametrize(
+    "seq_list",
+    [
+        [1],
+        [5, 0, 17, 0, 0, 130],
+        [0, 0, 0],
+        [1, 2, 3, 4, 5, 6, 7, 8],
+        [31, 32, 33, 63, 64, 65],
+        [300] * 8,
+        [600, 257, 256, 1030],
+    ],
+)
+@pytest.mark.parametrize("n,k", [(1024, 2048), (384, 640), (4096, 7168)])
+def test_group_gemm_blockwise_ragged(seq_list, n, k):
+    x, w, seqlens, cu, xscale, wscale, starts, avg = _make_blockwise(seq_list, n, k)
+    y = hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale, wscale, num_seq_per_group_avg=avg)
+    ref = _ref_blockwise(x, w, seq_list, starts, xscale, wscale)
+    assert y.shape == ref.shape and y.dtype == torch.bfloat16
+    assert torch.allclose(y.float(), ref.float(), rtol=0.05, atol=0.5)
+
+
+def test_group_gemm_blockwise_rejects_bad_arguments():
+    x, w, seqlens, cu, xscale, wscale, _, avg = _make_blockwise([8, 8], 256, 256)
+    with pytest.raises(RuntimeError):
+        hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale[:1].contiguous(), wscale, avg)
+    with pytest.raises(RuntimeError):
+        hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale, wscale[:, :, :1].contiguous(), avg)
+    with pytest.raises(RuntimeError):
+        hpc.group_gemm_blockwise_fp8(x, w, seqlens, cu, xscale.half(), wscale, avg)

@@ -9,11 +9,20 @@ import triton.language as tl
 
 
 @triton.jit
-def _locate_tile(LENGTHS, tile_m, GROUPS: tl.constexpr, BLOCK_GROUPS: tl.constexpr, BM: tl.constexpr):
-    """Map a flat m-tile index to (group, first row of the tile, rows left in the group).
+def _locate_tile(
+    LENGTHS,
+    tile_m,
+    GROUPS: tl.constexpr,
+    BLOCK_GROUPS: tl.constexpr,
+    BM: tl.constexpr,
+    SCALE_TILE: tl.constexpr,
+):
+    """Map a flat m-tile index to (group, first row of the tile, group length, scale start).
 
     Groups are laid out back to back, each taking cdiv(length, BM) tiles, so the group is the
     first one whose running tile count exceeds tile_m. group == GROUPS means "past the end".
+    scale start is where the group's x_scale columns begin: the running sum of lengths aligned
+    up to SCALE_TILE, the layout reformat_x_scale produces (unused when SCALE_TILE == 0).
     """
     groups = tl.arange(0, BLOCK_GROUPS)
     lengths = tl.load(LENGTHS + groups, groups < GROUPS, other=0)
@@ -22,7 +31,11 @@ def _locate_tile(LENGTHS, tile_m, GROUPS: tl.constexpr, BLOCK_GROUPS: tl.constex
     group = tl.sum((ends <= tile_m).to(tl.int32), 0)
     begin = tl.sum(tl.where(groups == group, ends - tiles, 0), 0)
     length = tl.sum(tl.where(groups == group, lengths, 0), 0)
-    return group, (tile_m - begin) * BM, length
+    scale_start = 0
+    if SCALE_TILE > 0:
+        aligned = (lengths + SCALE_TILE - 1) // SCALE_TILE * SCALE_TILE
+        scale_start = tl.sum(tl.where(groups < group, aligned, 0), 0)
+    return group, (tile_m - begin) * BM, length, scale_start
 
 
 @triton.jit
@@ -45,7 +58,7 @@ def _group_gemm_pertensor_kernel(
     pid = tl.program_id(0)
     tile_m = pid % MAX_TILES_M
     tile_n = pid // MAX_TILES_M
-    group, row0, length = _locate_tile(LENGTHS, tile_m, GROUPS, BLOCK_GROUPS, BM)
+    group, row0, length, _ = _locate_tile(LENGTHS, tile_m, GROUPS, BLOCK_GROUPS, BM, 0)
     if group >= GROUPS:
         return
     start = tl.load(CU + group).to(tl.int64)
@@ -63,6 +76,57 @@ def _group_gemm_pertensor_kernel(
         b = tl.load(b_ptrs + k0, k_mask[:, None] & col_mask[None, :], other=0.0)
         acc = tl.dot(a, b, acc)
     acc = acc * tl.load(YSCALE + group)
+    out = Y + (start + rows[:, None]) * N + cols[None, :]
+    tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
+
+
+@triton.jit
+def _group_gemm_blockwise_kernel(
+    X,
+    W,
+    Y,
+    LENGTHS,
+    CU,
+    XS,
+    WS,
+    XS_STRIDE,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    KP: tl.constexpr,
+    GROUPS: tl.constexpr,
+    BLOCK_GROUPS: tl.constexpr,
+    MAX_TILES_M: tl.constexpr,
+    SCALE_TILE: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+):
+    # Scales are per 128 of K (x: per token, w: per 128 of N), so each K step is one scale block.
+    BK: tl.constexpr = 128
+    pid = tl.program_id(0)
+    tile_m = pid % MAX_TILES_M
+    tile_n = pid // MAX_TILES_M
+    group, row0, length, scale_start = _locate_tile(
+        LENGTHS, tile_m, GROUPS, BLOCK_GROUPS, BM, SCALE_TILE
+    )
+    if group >= GROUPS:
+        return
+    start = tl.load(CU + group).to(tl.int64)
+    rows = row0 + tl.arange(0, BM)
+    cols = tile_n * BN + tl.arange(0, BN)
+    row_mask = rows < length
+    col_mask = cols < N
+    ks = tl.arange(0, BK)
+    a_ptrs = X + (start + rows[:, None]) * K + ks[None, :]
+    b_ptrs = W + group.to(tl.int64) * N * K + cols[None, :].to(tl.int64) * K + ks[:, None]
+    xs_ptrs = XS + (scale_start + rows).to(tl.int64)
+    ws_ptrs = WS + (group.to(tl.int64) * (N // 128) + cols // 128) * KP
+    acc = tl.zeros((BM, BN), tl.float32)
+    for kb in range(0, K // BK):
+        a = tl.load(a_ptrs + kb * BK, row_mask[:, None], other=0.0)
+        b = tl.load(b_ptrs + kb * BK, col_mask[None, :], other=0.0)
+        xs = tl.load(xs_ptrs + kb * XS_STRIDE, row_mask, other=0.0)
+        ws = tl.load(ws_ptrs + kb, col_mask, other=0.0)
+        acc += tl.dot(a, b) * xs[:, None] * ws[None, :]
     out = Y + (start + rows[:, None]) * N + cols[None, :]
     tl.store(out, acc.to(tl.bfloat16), row_mask[:, None] & col_mask[None, :])
 
@@ -115,6 +179,40 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
             bm,
             bn,
             bk,
+            num_warps=warps,
+            num_stages=stages,
+        )
+
+
+def group_gemm_blockwise_async(
+    x, weight, seqlens, cu_seqlens, x_scale, w_scale, num_seq_per_group_avg, scale_tile, y
+):
+    rows, k = x.shape
+    groups, n, _ = weight.shape
+    if not rows or not groups or not n:
+        return
+    bm, bn, _, warps, stages = pick_config(num_seq_per_group_avg, groups, n, x.device.index or 0)
+    max_tiles_m = triton.cdiv(rows, bm) + groups
+    grid = (max_tiles_m * triton.cdiv(n, bn),)
+    with torch.cuda.device(x.device):
+        _group_gemm_blockwise_kernel[grid](
+            x,
+            weight,
+            y,
+            seqlens,
+            cu_seqlens,
+            x_scale,
+            w_scale,
+            x_scale.shape[1],
+            n,
+            k,
+            w_scale.shape[2],
+            groups,
+            triton.next_power_of_2(groups),
+            max_tiles_m,
+            scale_tile,
+            bm,
+            bn,
             num_warps=warps,
             num_stages=stages,
         )

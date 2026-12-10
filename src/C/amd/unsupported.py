@@ -23,7 +23,6 @@ SCHEMAS = (
     "fuse_moe_mxfp8(Tensor x, Tensor x_scale, Tensor gate_up_weight, Tensor gate_up_weight_scale, Tensor down_weight, Tensor down_weight_scale, Tensor topk_ids, Tensor topk_scale, Tensor? shared_output, int rank_ep, int num_expert_total, float limit, Tensor? output) -> (Tensor)",
     "gemm_bf16xfp32(Tensor x, Tensor w_high, Tensor w_low, float scale, bool use_fp32_output, bool use_splitk, Tensor? split_flag) -> (Tensor)",
     "gated_mla_gemm(Tensor x, Tensor w, Tensor x2) -> Tensor",
-    "group_gemm_blockwise_fp8(Tensor x, Tensor weight, Tensor seqlens, Tensor cu_seqlens, Tensor xscale, Tensor wscale,int num_seq_per_group_avg, Tensor? output, Tensor? tma_desc, Tensor? task_map_workspace) -> (Tensor)",
     "group_gemm_fp8_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
     "group_gemm_fp8_scatter_cp_async(Tensor x, Tensor weight, Tensor y_scale, Tensor row_indices, Tensor seqlens, Tensor cu_seqlens, Tensor tiles, Tensor cu_tiles, bool use_task_map=False) -> (Tensor)",
     "fused_rmsnorm_with_scale(Tensor input, Tensor weight, Tensor scale, float eps, bool is_moe) -> (Tensor, Tensor, Tensor)",
@@ -76,8 +75,6 @@ DEFERRED = {
     "gemm_bf16xfp32": "matrix-unit kernel",
     # TODO(amd): gated_mla_gemm: matrix-unit kernel.
     "gated_mla_gemm": "matrix-unit kernel",
-    # TODO(amd): group_gemm_blockwise_fp8: FP8 data path.
-    "group_gemm_blockwise_fp8": "FP8 data path",
     # TODO(amd): group_gemm_fp8_cp_async: FP8 data path.
     "group_gemm_fp8_cp_async": "FP8 data path",
     # TODO(amd): group_gemm_fp8_scatter_cp_async: FP8 data path.

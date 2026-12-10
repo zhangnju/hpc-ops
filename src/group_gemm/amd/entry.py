@@ -5,7 +5,7 @@ import torch
 
 from hpc._amd.utils.validation import check_tensor, require
 
-from .group_gemm import group_gemm_pertensor_async
+from .group_gemm import group_gemm_blockwise_async, group_gemm_pertensor_async
 from .reformat import get_reformat_tile_size, reformat_x_scale_async
 
 
@@ -17,6 +17,9 @@ _GEMM_SCHEMA = (
 SCHEMAS = (
     _GEMM_SCHEMA.format(name="group_gemm_fp8"),
     _GEMM_SCHEMA.format(name="group_gemm_pertensor_fp8"),
+    "group_gemm_blockwise_fp8(Tensor x, Tensor weight, Tensor seqlens, Tensor cu_seqlens, "
+    "Tensor xscale, Tensor wscale, int num_seq_per_group_avg, Tensor? output, "
+    "Tensor? tma_desc, Tensor? task_map_workspace) -> (Tensor)",
     "reformat_x_scale(Tensor x_scale, Tensor seqlens, Tensor cu_seqlens, Tensor? out_x_scale, int num_seq_per_group_avg) -> (Tensor)",
 )
 
@@ -94,7 +97,64 @@ def group_gemm_fp8(
     return output
 
 
-# TODO(amd): blockwise FP8 grouped GEMM and the cp_async variants are not implemented yet.
+def group_gemm_blockwise_fp8(
+    x,
+    weight,
+    seqlens,
+    cu_seqlens,
+    xscale,
+    wscale,
+    num_seq_per_group_avg,
+    output=None,
+    tma_desc=None,
+    task_map_workspace=None,
+):
+    """Blockwise-scaled FP8 GEMM: scales are per 128 of K, x per token and weight per 128x128 tile.
+
+    xscale is [K/128, M_pad] with each group starting at the running sum of its length aligned to
+    the reformat_x_scale tile (see hpc.reformat_x_scale); wscale is [G, N/128, pad4(K/128)].
+    """
+    check_tensor(x, x, torch.float8_e4m3fn, "x")
+    check_tensor(weight, x, torch.float8_e4m3fn, "weight")
+    check_tensor(seqlens, x, torch.int32, "seqlens")
+    check_tensor(cu_seqlens, x, torch.int32, "cu_seqlens")
+    check_tensor(xscale, x, torch.float32, "xscale")
+    check_tensor(wscale, x, torch.float32, "wscale")
+    require(x.ndim == 2 and weight.ndim == 3, "expected x [M,K] and weight [G,N,K]")
+    groups, n, k = weight.shape
+    require(seqlens.shape == (groups,), "seqlens and weight must share the same num_group")
+    require(cu_seqlens.shape == (groups + 1,), "cu_seqlens must have num_group + 1 entries")
+    require(x.shape[1] == k, "x and weight must share the same k")
+    require(k % 128 == 0 and n % 128 == 0, "k and n must be multiples of 128")
+    require(
+        xscale.ndim == 2 and xscale.shape[0] == k // 128 and xscale.shape[1] >= x.shape[0],
+        "xscale must have shape [K/128, M_pad] with M_pad >= M",
+    )
+    require(
+        wscale.shape == (groups, n // 128, (k // 128 + 3) // 4 * 4),
+        "wscale must have shape [G, N/128, pad4(K/128)]",
+    )
+    m = x.shape[0]
+    if output is None:
+        output = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    else:
+        check_tensor(output, x, torch.bfloat16, "output")
+        require(output.shape == (m, n), "output must have shape [M,N]")
+    group_gemm_blockwise_async(
+        x,
+        weight,
+        seqlens,
+        cu_seqlens,
+        xscale,
+        wscale,
+        num_seq_per_group_avg,
+        get_reformat_tile_size(num_seq_per_group_avg),
+        output,
+    )
+    return output
+
+
+# TODO(amd): the cp_async grouped GEMM variants are not implemented yet.
 
 
 def register(library):
@@ -103,6 +163,7 @@ def register(library):
     implementations = {
         "group_gemm_fp8": group_gemm_fp8,
         "group_gemm_pertensor_fp8": group_gemm_fp8,
+        "group_gemm_blockwise_fp8": group_gemm_blockwise_fp8,
         "reformat_x_scale": reformat_x_scale,
     }
     for schema in SCHEMAS:
