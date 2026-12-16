@@ -9,31 +9,181 @@ import triton.language as tl
 # RMSNorm over one 128-wide head held as two 64-wide halves, so the weight for
 # the second half sits 64 elements further on.
 @triton.jit
-def _norm_pair(first, second, weight, offsets):
+def _norm_pair(first, second, weight_first, weight_second):
     inv = tl.rsqrt(tl.sum(first * first + second * second, 1) / 128 + 1e-6)
-    first = first * inv[:, None] * tl.load(weight + offsets)[None, :]
-    second = second * inv[:, None] * tl.load(weight + offsets + 64)[None, :]
+    first = first * inv[:, None] * weight_first[None, :]
+    second = second * inv[:, None] * weight_second[None, :]
     return first, second
 
 
 @triton.jit
-def _store_pair(destination, first, second, offsets):
-    tl.store(destination[:, None] + offsets[None, :], first)
-    tl.store(destination[:, None] + offsets[None, :] + 64, second)
+def _store_pair(destination, first, second, offsets, mask):
+    tl.store(destination[:, None] + offsets[None, :], first, mask=mask)
+    tl.store(destination[:, None] + offsets[None, :] + 64, second, mask=mask)
 
 
 # FP8 stores multiply by the quantization multiplier and saturate; a plain cast would turn values
 # past the range into NaN.
 @triton.jit
-def _store_pair_fp8(destination, first, second, offsets, multiplier, limit):
+def _store_pair_fp8(destination, first, second, offsets, multiplier, limit, mask):
     first = tl.minimum(tl.maximum(first * multiplier, -limit), limit)
     second = tl.minimum(tl.maximum(second * multiplier, -limit), limit)
-    tl.store(destination[:, None] + offsets[None, :], first.to(tl.float8e4nv))
-    tl.store(destination[:, None] + offsets[None, :] + 64, second.to(tl.float8e4nv))
+    tl.store(destination[:, None] + offsets[None, :], first.to(tl.float8e4nv), mask=mask)
+    tl.store(destination[:, None] + offsets[None, :] + 64, second.to(tl.float8e4nv), mask=mask)
 
 
-# Head groups reuse the token's request metadata and RoPE coefficients. The
-# programs after the token groups clear the unused tail of each last block.
+# Last request whose QINDEX entry is at or below `row` (-1 when none).
+@triton.jit
+def _find_request(QINDEX, row, REQUESTS: tl.constexpr):
+    lo = tl.full((), 0, tl.int32)
+    hi = tl.full((), REQUESTS + 1, tl.int32)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        boundary = tl.load(QINDEX + mid)
+        lo = tl.where(boundary <= row, mid + 1, lo)
+        hi = tl.where(boundary <= row, hi, mid)
+    return lo - 1
+
+
+# Loads one tile of four heads of the token row: the two 64-wide halves and, for KV heads, the value.
+@triton.jit
+def _load_tile(
+    QKV,
+    input_offset,
+    first_head,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    PARTIAL: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+):
+    heads = first_head + tl.arange(0, ROW_TILE)
+    offsets = tl.arange(0, 64)
+    if PARTIAL:
+        live = (heads < Q_HEADS + KV_HEADS)[:, None]
+    else:
+        live = None
+    source = QKV + input_offset + heads[:, None] * 128 + offsets[None, :]
+    first = tl.load(source, mask=live).to(tl.float32)
+    second = tl.load(source + 64, mask=live).to(tl.float32)
+    kv_heads = heads - Q_HEADS
+    vi = tl.arange(0, 128)
+    value_mask = kv_heads[:, None] >= 0
+    if PARTIAL:
+        value_mask = value_mask & live
+    value = tl.load(
+        QKV + input_offset + (Q_HEADS + KV_HEADS + kv_heads[:, None]) * 128 + vi[None, :],
+        mask=value_mask,
+    )
+    return first, second, value
+
+
+@triton.jit
+def _process_tile(
+    first,
+    second,
+    value,
+    first_head,
+    is_query,
+    weight_first,
+    weight_second,
+    cosine,
+    sine,
+    row,
+    request,
+    position,
+    physical,
+    QINDEX,
+    Q,
+    KCACHE,
+    VCACHE,
+    OUT_K,
+    OUT_V,
+    Q_SCALE,
+    Q_SCALE_INV,
+    K_SCALE,
+    V_SCALE,
+    upper_max,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    K_STRIDE: tl.constexpr,
+    V_STRIDE: tl.constexpr,
+    POLICY: tl.constexpr,
+    SEPARATE_K: tl.constexpr,
+    SEPARATE_V: tl.constexpr,
+    QUANT: tl.constexpr,
+    IS_PREFILL: tl.constexpr,
+    SCALE_PAD: tl.constexpr,
+    PARTIAL: tl.constexpr,
+    ROW_TILE: tl.constexpr,
+):
+    heads = first_head + tl.arange(0, ROW_TILE)
+    offsets = tl.arange(0, 64)
+    if PARTIAL:
+        live = (heads < Q_HEADS + KV_HEADS)[:, None]
+    else:
+        live = None
+    if POLICY == 2:
+        first, second = _norm_pair(first, second, weight_first, weight_second)
+    # NeoX pairing: element i rotates against element i + 64.
+    rotated_first = first * cosine[None, :] - second * sine[None, :]
+    second = second * cosine[None, :] + first * sine[None, :]
+    first = rotated_first
+    if POLICY == 1:
+        first, second = _norm_pair(first, second, weight_first, weight_second)
+    if is_query:
+        q_destination = Q + (row.to(tl.int64) * Q_HEADS + heads) * 128
+        if QUANT == 0:
+            _store_pair(q_destination, first, second, offsets, None)
+        elif QUANT == 1:
+            # dynamic: one scale per token and head from its absolute maximum
+            peak = tl.max(tl.maximum(tl.abs(first), tl.abs(second)), 1)
+            q_scale = peak / upper_max
+            if IS_PREFILL:
+                token = row - tl.load(QINDEX + request)
+                scale_at = (request * Q_HEADS + heads).to(tl.int64) * SCALE_PAD + token
+            else:
+                scale_at = row.to(tl.int64) * Q_HEADS + heads
+            tl.store(Q_SCALE + scale_at, q_scale)
+            multiplier = tl.where(q_scale > 0, 1.0 / q_scale, 0.0)
+            _store_pair_fp8(
+                q_destination, first, second, offsets, multiplier[:, None], upper_max, None
+            )
+        else:
+            _store_pair_fp8(
+                q_destination, first, second, offsets, tl.load(Q_SCALE_INV), upper_max, None
+            )
+    else:
+        kv_heads = heads - Q_HEADS
+        kv_offset = (position % BLOCK_SIZE * KV_HEADS + kv_heads) * 128
+        row_offset = (row.to(tl.int64) * KV_HEADS + kv_heads) * 128
+        if SEPARATE_K:
+            k_destination = OUT_K + row_offset
+        else:
+            k_destination = KCACHE + physical * K_STRIDE + kv_offset
+        if QUANT == 0:
+            _store_pair(k_destination, first, second, offsets, live)
+        else:
+            _store_pair_fp8(
+                k_destination, first, second, offsets, 1.0 / tl.load(K_SCALE), upper_max, live
+            )
+        vi = tl.arange(0, 128)
+        if SEPARATE_V:
+            destination = OUT_V + row_offset
+        else:
+            destination = VCACHE + physical * V_STRIDE + kv_offset
+        if QUANT == 0:
+            tl.store(destination[:, None] + vi[None, :], value, mask=live)
+        else:
+            v_quant = value.to(tl.float32) * (1.0 / tl.load(V_SCALE))
+            v_quant = tl.minimum(tl.maximum(v_quant, -upper_max), upper_max)
+            tl.store(destination[:, None] + vi[None, :], v_quant.to(tl.float8e4nv), mask=live)
+
+
+# Each program handles TILES tiles of four heads of one token, so the request lookup and the RoPE
+# coefficients are shared by up to eight heads and the data loads are in flight before the
+# metadata chain resolves. The programs before the token programs clear the unused tail of each
+# last block (and the split-K flag), so those long-running programs start first.
 @triton.jit
 def _rope_kernel(
     QKV,
@@ -50,6 +200,7 @@ def _rope_kernel(
     OUT_V,
     Q_SCALE,
     Q_SCALE_INV,
+    SPLIT_FLAG,
     K_SCALE,
     V_SCALE,
     upper_max,
@@ -57,7 +208,8 @@ def _rope_kernel(
     REQUESTS: tl.constexpr,
     Q_HEADS: tl.constexpr,
     KV_HEADS: tl.constexpr,
-    HEAD_TILE: tl.constexpr,
+    TILES: tl.constexpr,
+    ROW_TILE: tl.constexpr,
     TAIL_SPLITS: tl.constexpr,
     TAIL_TILE: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -70,137 +222,165 @@ def _rope_kernel(
     QUANT: tl.constexpr,
     IS_PREFILL: tl.constexpr,
     SCALE_PAD: tl.constexpr,
+    CLEAR_FLAG: tl.constexpr,
+    FLAG_TILE: tl.constexpr,
+    CLEAR_TAIL: tl.constexpr,
 ):
-    groups: tl.constexpr = (Q_HEADS + KV_HEADS) // HEAD_TILE
+    # Query heads fill whole programs; the last program of KV heads may be partly empty.
+    program_heads: tl.constexpr = ROW_TILE * TILES
+    q_groups: tl.constexpr = Q_HEADS // program_heads
+    groups: tl.constexpr = q_groups + (KV_HEADS + program_heads - 1) // program_heads
+    partial: tl.constexpr = KV_HEADS % program_heads != 0
+    # no tail programs at all when there is neither a cache tail nor a split-K flag to clear
+    tails: tl.constexpr = (CLEAR_TAIL or CLEAR_FLAG) * REQUESTS * TAIL_SPLITS
     program = tl.program_id(0)
-    if program >= ROWS * groups:
-        tail = program - ROWS * groups
-        request = tail // TAIL_SPLITS
+    if program < tails:
+        request = program // TAIL_SPLITS
+        if CLEAR_FLAG:
+            # the fp8 entry returns a zeroed [requests, kv_heads] flag; clearing it here saves a launch
+            if program % TAIL_SPLITS == 0:
+                lanes = tl.arange(0, FLAG_TILE)
+                tl.store(
+                    SPLIT_FLAG + request * KV_HEADS + lanes,
+                    tl.zeros((FLAG_TILE,), tl.int32),
+                    lanes < KV_HEADS,
+                )
         length = tl.load(LENGTHS + request)
         used = (length - 1) % BLOCK_SIZE + 1
-        if (length > 0) & (used < BLOCK_SIZE):
+        if CLEAR_TAIL and (length > 0) & (used < BLOCK_SIZE):
             physical = tl.load(
                 BLOCK_IDS + request.to(tl.int64) * MAX_BLOCKS + (length - 1) // BLOCK_SIZE
             ).to(tl.int64)
             page_width: tl.constexpr = KV_HEADS * 128
-            first = used * page_width + (tail % TAIL_SPLITS) * TAIL_TILE
+            first = used * page_width + (program % TAIL_SPLITS) * TAIL_TILE
             for start in range(first, BLOCK_SIZE * page_width, TAIL_SPLITS * TAIL_TILE):
                 idx = start + tl.arange(0, TAIL_TILE)
                 zero = tl.zeros((TAIL_TILE,), tl.float32)  # converts to the bf16 or fp8 cache type
                 tl.store(KCACHE + physical * K_STRIDE + idx, zero, idx < BLOCK_SIZE * page_width)
                 tl.store(VCACHE + physical * V_STRIDE + idx, zero, idx < BLOCK_SIZE * page_width)
     else:
+        program = program - tails
         row = program // groups
-        first_head = program % groups * HEAD_TILE
-        heads = first_head + tl.arange(0, HEAD_TILE)
-        is_query = first_head < Q_HEADS
-        # Find the request owning this row: the last QINDEX entry at or below it.
-        lo = tl.full((), 0, tl.int32)
-        hi = tl.full((), REQUESTS + 1, tl.int32)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            boundary = tl.load(QINDEX + mid)
-            lo = tl.where(boundary <= row, mid + 1, lo)
-            hi = tl.where(boundary <= row, hi, mid)
-        request = lo - 1
+        group = program % groups
+        is_query = group < q_groups
+        first_head = group * program_heads
+        offsets = tl.arange(0, 64)
+        input_offset = row.to(tl.int64) * (Q_HEADS + 2 * KV_HEADS) * 128
+        # Data loads only depend on the row, so they are issued before the metadata chain.
+        first0, second0, value0 = _load_tile(
+            QKV, input_offset, first_head, Q_HEADS, KV_HEADS, partial, ROW_TILE
+        )
+        if TILES == 2:
+            first1, second1, value1 = _load_tile(
+                QKV, input_offset, first_head + ROW_TILE, Q_HEADS, KV_HEADS, partial, ROW_TILE
+            )
+        weight_first = offsets.to(tl.float32)
+        weight_second = weight_first
+        if POLICY != 0:
+            weight = tl.where(is_query, Q_WEIGHT, K_WEIGHT)
+            weight_first = tl.load(weight + offsets)
+            weight_second = tl.load(weight + offsets + 64)
+        request = _find_request(QINDEX, row, REQUESTS)
         if request >= 0 and request < REQUESTS:
             length = tl.load(LENGTHS + request)
             if length > 0:
                 position = row + length - tl.load(QINDEX + request + 1)
                 if position >= 0:
-                    offsets = tl.arange(0, 64)
-                    input_offset = row.to(tl.int64) * (Q_HEADS + 2 * KV_HEADS) * 128
-                    source = QKV + input_offset + heads[:, None] * 128 + offsets[None, :]
-                    first = tl.load(source).to(tl.float32)
-                    second = tl.load(source + 64).to(tl.float32)
-                    if POLICY != 0:
-                        weight = tl.where(is_query, Q_WEIGHT, K_WEIGHT)
-                    if POLICY == 2:
-                        first, second = _norm_pair(first, second, weight, offsets)
-                    # NeoX pairing: element i rotates against element i + 64.
                     cosine = tl.load(COS_SIN + position.to(tl.int64) * 128 + offsets)
                     sine = tl.load(COS_SIN + position.to(tl.int64) * 128 + offsets + 64)
-                    rotated_first = first * cosine[None, :] - second * sine[None, :]
-                    second = second * cosine[None, :] + first * sine[None, :]
-                    first = rotated_first
-                    if POLICY == 1:
-                        first, second = _norm_pair(first, second, weight, offsets)
-                    if is_query:
-                        q_destination = Q + (row.to(tl.int64) * Q_HEADS + heads) * 128
-                        if QUANT == 0:
-                            _store_pair(q_destination, first, second, offsets)
-                        elif QUANT == 1:
-                            # dynamic: one scale per token and head from its absolute maximum
-                            peak = tl.max(tl.maximum(tl.abs(first), tl.abs(second)), 1)
-                            q_scale = peak / upper_max
-                            if IS_PREFILL:
-                                token = row - tl.load(QINDEX + request)
-                                scale_at = (request * Q_HEADS + heads).to(
-                                    tl.int64
-                                ) * SCALE_PAD + token
-                            else:
-                                scale_at = row.to(tl.int64) * Q_HEADS + heads
-                            tl.store(Q_SCALE + scale_at, q_scale)
-                            multiplier = tl.where(q_scale > 0, 1.0 / q_scale, 0.0)
-                            _store_pair_fp8(
-                                q_destination,
-                                first,
-                                second,
-                                offsets,
-                                multiplier[:, None],
-                                upper_max,
-                            )
-                        else:
-                            _store_pair_fp8(
-                                q_destination,
-                                first,
-                                second,
-                                offsets,
-                                tl.load(Q_SCALE_INV),
-                                upper_max,
-                            )
-                    else:
-                        kv_heads = heads - Q_HEADS
+                    physical = tl.zeros((), tl.int64)
+                    if not is_query:
                         if not SEPARATE_K or not SEPARATE_V:
                             physical = tl.load(
                                 BLOCK_IDS
                                 + request.to(tl.int64) * MAX_BLOCKS
                                 + position // BLOCK_SIZE
                             ).to(tl.int64)
-                            kv_offset = (position % BLOCK_SIZE * KV_HEADS + kv_heads) * 128
-                        row_offset = (row.to(tl.int64) * KV_HEADS + kv_heads) * 128
-                        if SEPARATE_K:
-                            k_destination = OUT_K + row_offset
-                        else:
-                            k_destination = KCACHE + physical * K_STRIDE + kv_offset
-                        if QUANT == 0:
-                            _store_pair(k_destination, first, second, offsets)
-                        else:
-                            _store_pair_fp8(
-                                k_destination,
-                                first,
-                                second,
-                                offsets,
-                                1.0 / tl.load(K_SCALE),
-                                upper_max,
-                            )
-                        vi = tl.arange(0, 128)
-                        value = tl.load(
-                            QKV
-                            + input_offset
-                            + (Q_HEADS + KV_HEADS + kv_heads[:, None]) * 128
-                            + vi[None, :]
+                    _process_tile(
+                        first0,
+                        second0,
+                        value0,
+                        first_head,
+                        is_query,
+                        weight_first,
+                        weight_second,
+                        cosine,
+                        sine,
+                        row,
+                        request,
+                        position,
+                        physical,
+                        QINDEX,
+                        Q,
+                        KCACHE,
+                        VCACHE,
+                        OUT_K,
+                        OUT_V,
+                        Q_SCALE,
+                        Q_SCALE_INV,
+                        K_SCALE,
+                        V_SCALE,
+                        upper_max,
+                        Q_HEADS,
+                        KV_HEADS,
+                        BLOCK_SIZE,
+                        K_STRIDE,
+                        V_STRIDE,
+                        POLICY,
+                        SEPARATE_K,
+                        SEPARATE_V,
+                        QUANT,
+                        IS_PREFILL,
+                        SCALE_PAD,
+                        partial,
+                        ROW_TILE,
+                    )
+                    if TILES == 2:
+                        _process_tile(
+                            first1,
+                            second1,
+                            value1,
+                            first_head + ROW_TILE,
+                            is_query,
+                            weight_first,
+                            weight_second,
+                            cosine,
+                            sine,
+                            row,
+                            request,
+                            position,
+                            physical,
+                            QINDEX,
+                            Q,
+                            KCACHE,
+                            VCACHE,
+                            OUT_K,
+                            OUT_V,
+                            Q_SCALE,
+                            Q_SCALE_INV,
+                            K_SCALE,
+                            V_SCALE,
+                            upper_max,
+                            Q_HEADS,
+                            KV_HEADS,
+                            BLOCK_SIZE,
+                            K_STRIDE,
+                            V_STRIDE,
+                            POLICY,
+                            SEPARATE_K,
+                            SEPARATE_V,
+                            QUANT,
+                            IS_PREFILL,
+                            SCALE_PAD,
+                            partial,
+                            ROW_TILE,
                         )
-                        if SEPARATE_V:
-                            destination = OUT_V + row_offset
-                        else:
-                            destination = VCACHE + physical * V_STRIDE + kv_offset
-                        if QUANT == 0:
-                            tl.store(destination[:, None] + vi[None, :], value)
-                        else:
-                            v_quant = value.to(tl.float32) * (1.0 / tl.load(V_SCALE))
-                            v_quant = tl.minimum(tl.maximum(v_quant, -upper_max), upper_max)
-                            tl.store(destination[:, None] + vi[None, :], v_quant.to(tl.float8e4nv))
+
+
+TAIL_TILE = 4096
+TAIL_PROGRAMS = 256
+TWO_TILE_ROWS = 128
+TWO_TILE_ROWS_SMALL = 512
 
 
 def rope_norm_store_kv_async(
@@ -225,23 +405,39 @@ def rope_norm_store_kv_async(
     v_scale=None,
     upper_max=448.0,
     scale_pad=0,
+    split_flag=None,
+    clear_tail=True,
 ):
     rows = qkv.shape[0]
     requests = num_seqlen_per_req.shape[0]
     q_heads = q.shape[1]
     kv_heads = kcache.shape[2]
     if requests:
-        head_tile = 4 if kv_heads == 8 else 1
-        groups = (q_heads + kv_heads) // head_tile
+        # Four-row tiles for 8 KV heads; one-row tiles otherwise (these keep the reduction order of
+        # the RMSNorm sum, so outputs stay bit-identical). Two tiles per program amortize the request
+        # lookup but lengthen each program, which only pays once there are enough rows.
+        row_tile = 4 if kv_heads == 8 else 1
+        if kv_heads == 8:
+            tiles = 2 if quant and rows >= TWO_TILE_ROWS else 1
+        else:
+            tiles = 2 if rows >= TWO_TILE_ROWS_SMALL else 1
+        groups = q_heads // (row_tile * tiles) + triton.cdiv(kv_heads, row_tile * tiles)
         # Split the wide cache tails when too few requests can fill the GPU.
+        tail_tile = TAIL_TILE
         tail_splits = (
-            min(16, triton.cdiv(kcache.shape[1] * kv_heads * 128, 4096))
-            if kv_heads == 8 and requests <= 16
+            max(
+                1,
+                min(
+                    triton.cdiv(kcache.shape[1] * kv_heads * 128, tail_tile),
+                    triton.cdiv(TAIL_PROGRAMS, requests),
+                ),
+            )
+            if clear_tail
             else 1
         )
-        tail_tile = 4096 if tail_splits > 1 else 512
         with torch.cuda.device(qkv.device):
-            _rope_kernel[(rows * groups + requests * tail_splits,)](
+            tail_programs = requests * tail_splits if (clear_tail or split_flag is not None) else 0
+            _rope_kernel[(rows * groups + tail_programs,)](
                 qkv,
                 cos_sin,
                 num_seqlen_per_req,
@@ -256,6 +452,7 @@ def rope_norm_store_kv_async(
                 out_v,
                 q_scale,
                 q_scale_inv,
+                split_flag,
                 k_scale,
                 v_scale,
                 upper_max,
@@ -263,7 +460,8 @@ def rope_norm_store_kv_async(
                 requests,
                 q_heads,
                 kv_heads,
-                head_tile,
+                tiles,
+                row_tile,
                 tail_splits,
                 tail_tile,
                 kcache.shape[1],
@@ -276,6 +474,9 @@ def rope_norm_store_kv_async(
                 quant,
                 is_prefill,
                 scale_pad,
+                split_flag is not None,
+                triton.next_power_of_2(kv_heads),
+                clear_tail,
                 num_warps=1,
                 enable_fp_fusion=False,
             )

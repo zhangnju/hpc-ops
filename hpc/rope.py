@@ -19,6 +19,7 @@ def rope_norm_store_kv(
     out_k: Optional[Tensor] = None,
     out_v: Optional[Tensor] = None,
     qk_norm_policy: int = 0,
+    clear_tail: bool = True,
 ) -> Tensor:
     """Applies RoPE to Q/K, optionally applies QK RMSNorm, and writes K/V into a paged KV cache.
 
@@ -71,6 +72,13 @@ def rope_norm_store_kv(
             - 0: No RMSNorm.
             - 1: RoPE then RMSNorm.
             - 2: RMSNorm then RoPE.
+        clear_tail: Whether to zero the unused rows that follow the last written token in the final
+            KV-cache block of every request (the default, and the only behavior of earlier versions).
+            Pass False when nothing reads those rows (attention that masks by sequence length) to skip
+            the zero writes, which dominate decode at large request counts. The rows keep whatever the
+            cache held before. Not supported by the CUDA backend yet.
+            Shape: scalar
+            Dtype: bool
 
     Returns:
         Tensor: Rotated (and optionally normalized) Q tensor.
@@ -95,6 +103,7 @@ def rope_norm_store_kv(
         out_k,
         out_v,
         qk_norm_policy,
+        clear_tail,
     )
 
 
@@ -119,6 +128,7 @@ def rope_norm_store_kv_fp8(
     out_k: Optional[Tensor] = None,
     out_v: Optional[Tensor] = None,
     qk_norm_policy: int = 0,
+    clear_tail: bool = True,
 ) -> Tuple[Tensor, Tensor, Tensor]:
     """Applies RoPE to Q/K with FP8 quantization, optionally applies QK RMSNorm, and writes K/V into a paged FP8 KV cache.
 
@@ -193,6 +203,13 @@ def rope_norm_store_kv_fp8(
             - 0: No RMSNorm.
             - 1: RoPE then RMSNorm.
             - 2: RMSNorm then RoPE.
+        clear_tail: Whether to zero the unused rows that follow the last written token in the final
+            KV-cache block of every request (the default, and the only behavior of earlier versions).
+            Pass False when nothing reads those rows (attention that masks by sequence length) to skip
+            the zero writes, which dominate decode at large request counts. The rows keep whatever the
+            cache held before. Not supported by the CUDA backend yet.
+            Shape: scalar
+            Dtype: bool
 
     Returns:
         Tuple of:
@@ -231,6 +248,7 @@ def rope_norm_store_kv_fp8(
         out_k,
         out_v,
         qk_norm_policy,
+        clear_tail,
     )
 
 
@@ -250,6 +268,7 @@ def rope_norm_store_kv_fake(
     out_k,
     out_v,
     qk_norm_policy,
+    clear_tail=True,
 ):
     hidden_size = qkv.shape[-1]
     kv_heads = key_cache.shape[-2]
@@ -282,6 +301,7 @@ def rope_norm_store_kv_fp8_fake(
     out_k,
     out_v,
     qk_norm_policy,
+    clear_tail=True,
 ):
     num_rows = qkv.shape[0]
     qk_dim = key_cache.shape[-1]

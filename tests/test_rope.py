@@ -521,3 +521,101 @@ def test_fp8_rope_rejects_bad_arguments():
         call(quant=2)  # static quantization needs q_scale_inv
     with pytest.raises(RuntimeError):
         call(upper_max=1000.0)  # larger than the FP8 range
+
+
+def _tail_mask(num_seqlen, kv_indices, kcache):
+    """[blocks, block_size] bool: rows after the last written token of every request's last block."""
+    block = kcache.shape[1]
+    mask = torch.zeros(kcache.shape[:2], dtype=torch.bool, device=kcache.device)
+    for r in range(num_seqlen.shape[0]):
+        n = int(num_seqlen[r])
+        used = (n - 1) % block + 1
+        if n > 0 and used < block:
+            mask[int(kv_indices[r, (n - 1) // block]), used:] = True
+    return mask
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("is_prefill,mtp", [(False, 0), (False, 2), (True, 0)])
+@pytest.mark.parametrize("num_q,num_kv", [(8, 1), (64, 8)])
+def test_clear_tail_false_leaves_the_cache_tail_alone(fp8, is_prefill, mtp, num_q, num_kv):
+    # clear_tail=False must change nothing but the zero fill: the outputs and every written row
+    # equal the default's, and the tail keeps its old contents (the default zeroes it).
+    qkv, ns, qi, kc, vc, ki, qw, kw, cs, real = prepare_inputs(
+        37, is_prefill, mtp, num_q, num_kv, 128
+    )
+    if fp8:
+        kc, vc = kc.to(torch.float8_e4m3fn), vc.to(torch.float8_e4m3fn)
+        scale = torch.tensor([0.05], dtype=torch.float32, device="cuda")
+        kwargs = dict(
+            k_scale=scale,
+            v_scale=scale,
+            quant_policy=2,
+            max_seqlens=1024,
+            q_scale_inv=torch.tensor([1.0], device="cuda"),
+        )
+    tail = _tail_mask(ns, ki, kc)
+    assert tail.any()
+    outputs = []
+    for clear in (True, False):
+        kcache, vcache = kc.clone(), vc.clone()
+        if fp8:
+            result = hpc.rope_norm_store_kv_fp8(
+                kcache,
+                vcache,
+                qkv,
+                cs,
+                ns,
+                qi,
+                ki,
+                is_prefill,
+                kwargs["k_scale"],
+                kwargs["v_scale"],
+                kwargs["quant_policy"],
+                kwargs["max_seqlens"],
+                None,
+                kwargs["q_scale_inv"],
+                qw,
+                kw,
+                qk_norm_policy=1,
+                clear_tail=clear,
+            )
+            assert torch.count_nonzero(result[2]) == 0  # the split-K flag is cleared either way
+        else:
+            result = hpc.rope_norm_store_kv(
+                kcache,
+                vcache,
+                qkv,
+                cs,
+                ns,
+                qi,
+                ki,
+                is_prefill,
+                qw,
+                kw,
+                qk_norm_policy=1,
+                clear_tail=clear,
+            )
+        outputs.append(
+            (
+                result,
+                kcache.view(torch.uint8) if fp8 else kcache,
+                vcache.view(torch.uint8) if fp8 else vcache,
+            )
+        )
+    (res_true, k_true, v_true), (res_false, k_false, v_false) = outputs
+    q_true = res_true[0] if fp8 else res_true
+    q_false = res_false[0] if fp8 else res_false
+    rows = (
+        slice(None) if real is None else slice(0, real)
+    )  # decode pads the batch; padding rows are never written
+    q_true, q_false = q_true[rows], q_false[rows]
+    assert torch.equal(
+        q_true.view(torch.uint8) if fp8 else q_true, q_false.view(torch.uint8) if fp8 else q_false
+    )
+    keep = ~tail
+    assert torch.equal(k_true[keep], k_false[keep]) and torch.equal(v_true[keep], v_false[keep])
+    k_old = kc.view(torch.uint8) if fp8 else kc
+    v_old = vc.view(torch.uint8) if fp8 else vc
+    assert torch.count_nonzero(k_true[tail]) == 0 and torch.count_nonzero(v_true[tail]) == 0
+    assert torch.equal(k_false[tail], k_old[tail]) and torch.equal(v_false[tail], v_old[tail])

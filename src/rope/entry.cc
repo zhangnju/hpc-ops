@@ -20,7 +20,7 @@ torch::Tensor rope_norm_store_kv_entry(
     const torch::Tensor &q_index, const torch::Tensor &kvcache_indices, bool is_prefill,
     std::optional<torch::Tensor> q_norm_weight_opt, std::optional<torch::Tensor> k_norm_weight_opt,
     std::optional<torch::Tensor> out_q_opt, std::optional<torch::Tensor> out_k_opt,
-    std::optional<torch::Tensor> out_v_opt, int64_t qk_norm_policy) {
+    std::optional<torch::Tensor> out_v_opt, int64_t qk_norm_policy, bool clear_tail) {
   auto stream = at::cuda::getCurrentCUDAStream(qkv.get_device());
   TORCH_CHECK(qkv.is_contiguous(), "qkv tensor must be contiguous");
   TORCH_CHECK(cos_sin.is_contiguous(), "cos_sin tensor must be contiguous");
@@ -28,6 +28,8 @@ torch::Tensor rope_norm_store_kv_entry(
   TORCH_CHECK(kvcache_indices.is_contiguous(), "kvcache_indices tensor must be contiguous");
 
   TORCH_CHECK(qk_norm_policy >= 0 && qk_norm_policy <= 2, "qk_norm_policy must be 0, 1 or 2");
+  // TODO(cuda): skipping the zero fill of the last KV block is only implemented for ROCm so far.
+  TORCH_CHECK(clear_tail, "clear_tail=False is not supported by the CUDA backend yet");
 
   // Get dimensions
   int num_req = num_seqlen_per_req.size(0);
@@ -101,7 +103,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rope_norm_store_kv_fp8_e
     std::optional<torch::Tensor> q_scale_inv_opt, std::optional<torch::Tensor> q_norm_weight_opt,
     std::optional<torch::Tensor> k_norm_weight_opt, std::optional<torch::Tensor> out_q_opt,
     std::optional<torch::Tensor> out_k_opt, std::optional<torch::Tensor> out_v_opt,
-    int64_t qk_norm_policy) {
+    int64_t qk_norm_policy, bool clear_tail) {
   auto stream = at::cuda::getCurrentCUDAStream(qkv.get_device());
   TORCH_CHECK(qkv.is_contiguous(), "qkv tensor must be contiguous");
   TORCH_CHECK(cos_sin.is_contiguous(), "cos_sin tensor must be contiguous");
@@ -115,6 +117,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> rope_norm_store_kv_fp8_e
   TORCH_CHECK(vcache.dtype().itemsize() == 1, "vcache must be 1-byte dtype");
 
   TORCH_CHECK(qk_norm_policy >= 0 && qk_norm_policy <= 2, "qk_norm_policy must be 0, 1 or 2");
+  // TODO(cuda): skipping the zero fill of the last KV block is only implemented for ROCm so far.
+  TORCH_CHECK(clear_tail, "clear_tail=False is not supported by the CUDA backend yet");
 
   using DType = __nv_bfloat16;
   using QType = __nv_fp8_e4m3;
@@ -225,7 +229,8 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "rope_norm_store_kv(Tensor! kcache, Tensor! vcache, Tensor qkv, Tensor cos_sin, "
       "Tensor num_seqlen_per_req, Tensor q_index, Tensor kvcache_indices, bool is_prefill, "
       "Tensor? q_norm_weight, Tensor? k_norm_weight, "
-      "Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0) -> "
+      "Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0, bool "
+      "clear_tail=True) -> "
       "Tensor");
   m.impl("rope_norm_store_kv", torch::kCUDA, &hpc::rope::rope_norm_store_kv_entry);
 
@@ -235,7 +240,8 @@ TORCH_LIBRARY_FRAGMENT(hpc, m) {
       "bool is_prefill, Tensor k_scale, Tensor v_scale, "
       "int quant_policy, int max_seqlens, float? upper_max, Tensor? q_scale_inv, "
       "Tensor? q_norm_weight, Tensor? k_norm_weight, "
-      "Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0) -> "
+      "Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0, bool "
+      "clear_tail=True) -> "
       "(Tensor, Tensor, Tensor)");
   m.impl("rope_norm_store_kv_fp8", torch::kCUDA, &hpc::rope::rope_norm_store_kv_fp8_entry);
 }

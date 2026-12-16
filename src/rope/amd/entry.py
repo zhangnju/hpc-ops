@@ -9,8 +9,8 @@ from .rope import rope_norm_store_kv_async
 
 
 SCHEMAS = (
-    "rope_norm_store_kv_fp8(Tensor! kcache, Tensor! vcache, Tensor qkv, Tensor cos_sin, Tensor num_seqlen_per_req, Tensor q_index, Tensor kvcache_indices, bool is_prefill, Tensor k_scale, Tensor v_scale, int quant_policy, int max_seqlens, float? upper_max, Tensor? q_scale_inv, Tensor? q_norm_weight, Tensor? k_norm_weight, Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0) -> (Tensor, Tensor, Tensor)",
-    "rope_norm_store_kv(Tensor! kcache, Tensor! vcache, Tensor qkv, Tensor cos_sin, Tensor num_seqlen_per_req, Tensor q_index, Tensor kvcache_indices, bool is_prefill, Tensor? q_norm_weight, Tensor? k_norm_weight, Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0) -> Tensor",
+    "rope_norm_store_kv_fp8(Tensor! kcache, Tensor! vcache, Tensor qkv, Tensor cos_sin, Tensor num_seqlen_per_req, Tensor q_index, Tensor kvcache_indices, bool is_prefill, Tensor k_scale, Tensor v_scale, int quant_policy, int max_seqlens, float? upper_max, Tensor? q_scale_inv, Tensor? q_norm_weight, Tensor? k_norm_weight, Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0, bool clear_tail=True) -> (Tensor, Tensor, Tensor)",
+    "rope_norm_store_kv(Tensor! kcache, Tensor! vcache, Tensor qkv, Tensor cos_sin, Tensor num_seqlen_per_req, Tensor q_index, Tensor kvcache_indices, bool is_prefill, Tensor? q_norm_weight, Tensor? k_norm_weight, Tensor? out_q=None, Tensor? out_k=None, Tensor? out_v=None, int qk_norm_policy=0, bool clear_tail=True) -> Tensor",
 )
 
 
@@ -29,6 +29,7 @@ def rope_norm_store_kv(
     out_k=None,
     out_v=None,
     qk_norm_policy=0,
+    clear_tail=True,
 ):
     check_bf16(qkv, qkv, "qkv")
     check_tensor(cos_sin, qkv, torch.float32, "cos_sin")
@@ -105,6 +106,7 @@ def rope_norm_store_kv(
         out_k,
         out_v,
         qk_norm_policy,
+        clear_tail=clear_tail,
     )
     return q
 
@@ -130,6 +132,7 @@ def rope_norm_store_kv_fp8(
     out_k=None,
     out_v=None,
     qk_norm_policy=0,
+    clear_tail=True,
 ):
     """RoPE (+ optional QK RMSNorm) with FP8 output: Q quantized, K/V stored quantized in the cache.
 
@@ -222,7 +225,9 @@ def rope_norm_store_kv_fp8(
             )
         else:
             q_scale = torch.empty((rows, q_heads), device=device, dtype=torch.float32)
-    split_k_flag = torch.zeros((requests, kv_heads), device=device, dtype=torch.int32)
+    split_k_flag = torch.empty(
+        (requests, kv_heads), device=device, dtype=torch.int32
+    )  # cleared by the kernel
     rope_norm_store_kv_async(
         kcache,
         vcache,
@@ -239,12 +244,14 @@ def rope_norm_store_kv_fp8(
         qk_norm_policy,
         quant=quant_policy,
         is_prefill=bool(is_prefill),
+        clear_tail=clear_tail,
         q_scale=q_scale,
         q_scale_inv=q_scale_inv,
         k_scale=k_scale,
         v_scale=v_scale,
         upper_max=limit,
         scale_pad=scale_pad,
+        split_flag=split_k_flag if requests else None,
     )
     return q, q_scale, split_k_flag
 
