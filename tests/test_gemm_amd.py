@@ -18,7 +18,6 @@ def _split_weight(w, scale=1 / 256):
     return high, low, scale
 
 
-
 @pytest.fixture(autouse=True)
 def _exact_fp32_matmul():
     # Another test module sets torch.backends.cuda.matmul.allow_tf32 at import, which would turn the
@@ -27,6 +26,7 @@ def _exact_fp32_matmul():
     torch.backends.cuda.matmul.allow_tf32 = False
     yield
     torch.backends.cuda.matmul.allow_tf32 = previous
+
 
 @pytest.mark.parametrize("m", [1, 3, 16, 17, 100, 129, 1000, 4097])
 @pytest.mark.parametrize("n,k", [(64, 256), (192, 4096), (1000, 640), (2048, 1000), (1, 128)])
@@ -39,10 +39,14 @@ def test_bf16xfp32_matches_fp32_and_beats_plain_bf16(m, n, k, fp32_out):
     out = hpc.gemm_bf16xfp32(x, high, low, scale, fp32_out, True)
     want = x.float() @ w.t()
     assert out.shape == (m, n) and out.dtype == (torch.float32 if fp32_out else torch.bfloat16)
-    tol = 2e-3 if fp32_out else 8e-3  # relative to the output scale; bf16 output adds its own rounding
+    tol = (
+        2e-3 if fp32_out else 8e-3
+    )  # relative to the output scale; bf16 output adds its own rounding
     assert (out.float() - want).abs().max() < tol * want.abs().max() + 1e-3
     if fp32_out and k >= 640:
-        plain = (x @ w.to(torch.bfloat16).t()).float()  # a single bf16 product loses the low weight bits
+        plain = (
+            x @ w.to(torch.bfloat16).t()
+        ).float()  # a single bf16 product loses the low weight bits
         assert (out - want).abs().mean() < (plain - want).abs().mean()
 
 

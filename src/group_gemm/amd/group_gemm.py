@@ -314,7 +314,10 @@ def _row_windows(x, y, n, k):
     """Row windows [r0, r1) such that x[r0:r1] and y[r0:r1] each fit in a 2GB buffer range."""
     rows = x.shape[0]
     per_row = max(k * x.element_size(), n * y.element_size())
-    if x.untyped_storage().size() <= _MAX_BUFFER_BYTES and y.untyped_storage().size() <= _MAX_BUFFER_BYTES:
+    if (
+        x.untyped_storage().size() <= _MAX_BUFFER_BYTES
+        and y.untyped_storage().size() <= _MAX_BUFFER_BYTES
+    ):
         return [(0, rows)]
     return _row_chunks(rows, per_row)
 
@@ -324,9 +327,7 @@ def group_gemm_pertensor_async(x, weight, seqlens, cu_seqlens, y_scale, num_seq_
     groups, n, _ = weight.shape
     if not rows or not groups or not n:
         return
-    bm, bn, bk, warps, stages = pick_config(
-        num_seq_per_group_avg, groups, n, x.device.index or 0
-    )
+    bm, bn, bk, warps, stages = pick_config(num_seq_per_group_avg, groups, n, x.device.index or 0)
     num_xcd = _num_xcd(x.device.index or 0)
     with torch.cuda.device(x.device):
         # Windows over the rows (x and y) and over the groups (weights) keep every operand under

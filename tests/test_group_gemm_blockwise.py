@@ -257,8 +257,12 @@ def _ref_blockwise(x, w, seq_list, starts, xscale, wscale):
     row = 0
     for gi, length in enumerate(seq_list):
         if length:
-            xs = xscale[:, starts[gi] : starts[gi] + length].repeat_interleave(128, 0).t()  # [len,K]
-            ws = wscale[gi, :, : k // 128].repeat_interleave(128, 0).repeat_interleave(128, 1)  # [N,K]
+            xs = (
+                xscale[:, starts[gi] : starts[gi] + length].repeat_interleave(128, 0).t()
+            )  # [len,K]
+            ws = (
+                wscale[gi, :, : k // 128].repeat_interleave(128, 0).repeat_interleave(128, 1)
+            )  # [N,K]
             xd = x[row : row + length].float() * xs
             wd = w[gi].float() * ws
             y[row : row + length] = (xd @ wd.t()).to(torch.bfloat16)

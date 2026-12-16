@@ -228,7 +228,10 @@ def test_masked_blockwise_scales_and_roundtrip(inter):
     gate_up = torch.randn((experts * capacity, 2 * inter), dtype=torch.bfloat16, device="cuda") * 2
     counts = torch.tensor([20, 0, 7], dtype=torch.int32, device="cuda")
     out, scale = hpc.masked_act_mul_and_blockwise_quant(gate_up, counts)
-    assert out.shape == (experts * capacity, inter) and scale.shape == (experts * capacity, inter // 128)
+    assert out.shape == (experts * capacity, inter) and scale.shape == (
+        experts * capacity,
+        inter // 128,
+    )
     gate, up = torch.chunk(gate_up.float(), 2, dim=1)
     full = gate / (1 + (-gate).exp()) * up
     row = torch.arange(experts * capacity, device="cuda")
@@ -249,7 +252,11 @@ def test_scaled_fp8_quant(dtype, shape):
     ref = (x.float() / 0.5).clamp(-448, 448).to(torch.float8_e4m3fn)
     assert out.shape == x.shape and out.dtype == torch.float8_e4m3fn
     assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
-    huge = torch.full((8,), 1e6, device="cuda").to(dtype) if dtype != torch.float16 else torch.full((8,), 6e4, dtype=dtype, device="cuda")
+    huge = (
+        torch.full((8,), 1e6, device="cuda").to(dtype)
+        if dtype != torch.float16
+        else torch.full((8,), 6e4, dtype=dtype, device="cuda")
+    )
     assert float(hpc.scaled_fp8_quant(huge, scale)[0].float().max()) == 448.0
     with pytest.raises(RuntimeError):
         hpc.scaled_fp8_quant(x, None)

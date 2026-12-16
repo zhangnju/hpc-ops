@@ -50,7 +50,9 @@ def masked_act_mul_and_quant(input, scale, num_per_expert, output=None):
     check_tensor(num_per_expert, input, torch.int32, "num_per_expert")
     require(scale.numel() == 1, "scale must contain one element")
     require(
-        num_per_expert.ndim == 1 and num_per_expert.numel() > 0 and rows % num_per_expert.numel() == 0,
+        num_per_expert.ndim == 1
+        and num_per_expert.numel() > 0
+        and rows % num_per_expert.numel() == 0,
         "rows must be num_expert * capacity",
     )
     out = _output(output, input, (rows, inter))
@@ -63,7 +65,9 @@ def masked_act_mul_and_blockwise_quant(input, num_per_expert, output=None, outpu
     check_tensor(num_per_expert, input, torch.int32, "num_per_expert")
     require(inter % 128 == 0, "intermediate size must be a multiple of 128")
     require(
-        num_per_expert.ndim == 1 and num_per_expert.numel() > 0 and rows % num_per_expert.numel() == 0,
+        num_per_expert.ndim == 1
+        and num_per_expert.numel() > 0
+        and rows % num_per_expert.numel() == 0,
         "rows must be num_expert * capacity",
     )
     out = _output(output, input, (rows, inter))

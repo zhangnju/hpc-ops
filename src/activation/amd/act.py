@@ -152,7 +152,17 @@ def masked_act_mul_and_blockwise_quant_async(out, out_scale, x, num_per_expert):
     block = max(min(1024, triton.next_power_of_2(inter)), 128)
     with torch.cuda.device(x.device):
         _act_mul_blockwise_quant_kernel[(rows, triton.cdiv(inter, block))](
-            out, out_scale, x, None, num_per_expert, capacity, inter, block, False, True, num_warps=4
+            out,
+            out_scale,
+            x,
+            None,
+            num_per_expert,
+            capacity,
+            inter,
+            block,
+            False,
+            True,
+            num_warps=4,
         )
 
 

@@ -89,7 +89,9 @@ def test_rmsnorm_with_scale_any_hidden_size_and_rows(hidden, rows, is_moe):
 def test_rmsnorm_with_scale_saturates_and_accepts_row_vector_weight():
     x = torch.full((4, 256), 3.0, dtype=torch.bfloat16, device="cuda")
     w = torch.full((1, 256), 4.0, dtype=torch.bfloat16, device="cuda")  # [1, hidden] like the tests
-    out = hpc.normalization.fused_rmsnorm_with_scale(x, w, scale=torch.tensor([0.001], device="cuda"), eps=1e-6)
+    out = hpc.normalization.fused_rmsnorm_with_scale(
+        x, w, scale=torch.tensor([0.001], device="cuda"), eps=1e-6
+    )
     assert torch.isfinite(out.float()).all() and float(out.float().max()) == 448.0
 
 

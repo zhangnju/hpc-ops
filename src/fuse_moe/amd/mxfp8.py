@@ -82,7 +82,11 @@ def _mx_gemm_kernel(
         w = tl.load(w_ptrs + (k0 // 2 if W_FP4 else k0), col_mask[None, :], other=0)
         c = k0 // 32 + sc[None, :]
         w_scale = tl.load(
-            ws_base + ((r // 128) * (KS // 4) + c // 4) * 512 + (r % 32) * 16 + ((r % 128) // 32) * 4 + c % 4,
+            ws_base
+            + ((r // 128) * (KS // 4) + c // 4) * 512
+            + (r % 32) * 16
+            + ((r % 128) // 32) * 4
+            + c % 4,
             col_mask[:, None],
             other=0,
         )
@@ -151,15 +155,45 @@ def mx_group_gemm_async(x, x_scale, weight, weight_scale, seqlens, cu_seqlens, a
             max_tiles_m = triton.cdiv(rows, bm) + (g1 - g0)
             grid = _padded_grid(max_tiles_m, triton.cdiv(n, bn), num_xcd, run)
             _mx_gemm_kernel[grid](
-                x8, x_scale, _windowed(w8[g0:g1]), _windowed(weight_scale[g0:g1]), out, seqlens, cu_seqlens,
-                n, k, groups, triton.next_power_of_2(groups), max_tiles_m, bm, bn, bk, num_xcd, run, g0, g1, fp4,
-                num_warps=warps, num_stages=stages,
+                x8,
+                x_scale,
+                _windowed(w8[g0:g1]),
+                _windowed(weight_scale[g0:g1]),
+                out,
+                seqlens,
+                cu_seqlens,
+                n,
+                k,
+                groups,
+                triton.next_power_of_2(groups),
+                max_tiles_m,
+                bm,
+                bn,
+                bk,
+                num_xcd,
+                run,
+                g0,
+                g1,
+                fp4,
+                num_warps=warps,
+                num_stages=stages,
             )
 
 
 def fuse_moe_mxfp8_async(
-    x, x_scale, gate_up_weight, gate_up_scale, down_weight, down_scale, topk_ids, topk_scale,
-    shared_output, rank_ep, num_expert_total, limit, y,
+    x,
+    x_scale,
+    gate_up_weight,
+    gate_up_scale,
+    down_weight,
+    down_scale,
+    topk_ids,
+    topk_scale,
+    shared_output,
+    rank_ep,
+    num_expert_total,
+    limit,
+    y,
 ):
     num_seq, hidden = x.shape
     num_topk = topk_ids.shape[1]
@@ -180,7 +214,17 @@ def fuse_moe_mxfp8_async(
     # enough elements across a rounding boundary to break the 2% check (bf16 failed 24 of 54 cases).
     # The down projection feeds a bf16 reduction anyway, so its buffer is bf16.
     gate_up = torch.empty((total, 2 * inter), device=device, dtype=torch.float32)
-    mx_group_gemm_async(gate_up_input, input_scale, gate_up_weight, gate_up_scale, seqlens, cu_seqlens, avg, gate_up, fp4)
+    mx_group_gemm_async(
+        gate_up_input,
+        input_scale,
+        gate_up_weight,
+        gate_up_scale,
+        seqlens,
+        cu_seqlens,
+        avg,
+        gate_up,
+        fp4,
+    )
 
     act = torch.empty((total, inter), device=device, dtype=torch.float8_e4m3fn)
     act_scale = torch.empty((total, inter // 32), device=device, dtype=torch.uint8)
@@ -189,10 +233,20 @@ def fuse_moe_mxfp8_async(
     with torch.cuda.device(device):
         if total:
             _swiglu_mxfp8_kernel[(total, triton.cdiv(inter, block))](
-                gate_up, act, act_scale, cu_seqlens, float(limit) if has_limit else 0.0, num_expert,
-                inter, block, has_limit, num_warps=4,
+                gate_up,
+                act,
+                act_scale,
+                cu_seqlens,
+                float(limit) if has_limit else 0.0,
+                num_expert,
+                inter,
+                block,
+                has_limit,
+                num_warps=4,
             )
 
     down = torch.empty((total, hidden), device=device, dtype=torch.bfloat16)
-    mx_group_gemm_async(act, act_scale, down_weight, down_scale, seqlens, cu_seqlens, avg, down, fp4)
+    mx_group_gemm_async(
+        act, act_scale, down_weight, down_scale, seqlens, cu_seqlens, avg, down, fp4
+    )
     reduce_async(down, topk_pos, topk_scale, shared_output, y)

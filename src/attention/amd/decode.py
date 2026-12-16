@@ -74,7 +74,11 @@ def _decode_split_kernel(
         pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
         slot = (offs_n % BS).to(tl.int64)
         k_rows = tl.load(
-            KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :],
+            KC
+            + pages[:, None] * stride_kb
+            + slot[:, None] * stride_ks
+            + kv_head * stride_kh
+            + offs_dq[None, :],
             mask=in_range[:, None],
             other=0.0,
         )
@@ -87,7 +91,11 @@ def _decode_split_kernel(
         alpha = tl.math.exp2(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(
-            VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :],
+            VC
+            + pages[:, None] * stride_vb
+            + slot[:, None] * stride_vs
+            + kv_head * stride_vh
+            + offs_dv[None, :],
             mask=in_range[:, None],
             other=0.0,
         )

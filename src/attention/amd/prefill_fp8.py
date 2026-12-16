@@ -15,9 +15,28 @@ P_SCALE = tl.constexpr(256.0)
 
 @triton.jit
 def _fp8_step(
-    q, row_scale, q_pos, m_i, l_i, acc, n0, kv_len, block_row, KC, VC, KSCALE,
-    stride_kb, stride_ks, stride_kh, stride_vb, stride_vs, stride_vh,
-    stride_ksc_b, stride_ksc_s, stride_ksc_h, stride_ksc_t,
+    q,
+    row_scale,
+    q_pos,
+    m_i,
+    l_i,
+    acc,
+    n0,
+    kv_len,
+    block_row,
+    KC,
+    VC,
+    KSCALE,
+    stride_kb,
+    stride_ks,
+    stride_kh,
+    stride_vb,
+    stride_vs,
+    stride_vh,
+    stride_ksc_b,
+    stride_ksc_s,
+    stride_ksc_h,
+    stride_ksc_t,
     kv_head,
     DQ: tl.constexpr,
     DV: tl.constexpr,
@@ -36,7 +55,13 @@ def _fp8_step(
     else:
         pages = tl.load(block_row + offs_n // BS).to(tl.int64)
     slot = (offs_n % BS).to(tl.int64)
-    k_ptrs = KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :]
+    k_ptrs = (
+        KC
+        + pages[:, None] * stride_kb
+        + slot[:, None] * stride_ks
+        + kv_head * stride_kh
+        + offs_dq[None, :]
+    )
     if MASKED:
         k_rows = tl.load(k_ptrs, mask=in_range[:, None], other=0.0)
     else:
@@ -44,7 +69,13 @@ def _fp8_step(
     s = tl.dot(q, tl.trans(k_rows)) * row_scale[:, None]
     if K_PER_TOKEN:
         # One fp32 per (token, head), stored [block, slot // 32, head, slot % 32].
-        ks_ptrs = KSCALE + pages * stride_ksc_b + (slot // 32) * stride_ksc_s + kv_head * stride_ksc_h + (slot % 32) * stride_ksc_t
+        ks_ptrs = (
+            KSCALE
+            + pages * stride_ksc_b
+            + (slot // 32) * stride_ksc_s
+            + kv_head * stride_ksc_h
+            + (slot % 32) * stride_ksc_t
+        )
         if MASKED:
             k_scale = tl.load(ks_ptrs, mask=in_range, other=0.0)
         else:
@@ -61,7 +92,13 @@ def _fp8_step(
     p = tl.math.exp2(s - m_safe[:, None])
     alpha = tl.math.exp2(m_i - m_safe)
     l_i = l_i * alpha + tl.sum(p, 1)
-    v_ptrs = VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :]
+    v_ptrs = (
+        VC
+        + pages[:, None] * stride_vb
+        + slot[:, None] * stride_vs
+        + kv_head * stride_vh
+        + offs_dv[None, :]
+    )
     if MASKED:
         v = tl.load(v_ptrs, mask=in_range[:, None], other=0.0)
     else:
@@ -155,27 +192,85 @@ def _attn_kvcache_prefill_fp8_kernel(
         active = True
         if HAS_MASK:
             col = n0 // 128
-            flag = tl.load(MASK + batch.to(tl.int64) * stride_mb + head * stride_mh + tile * stride_mr + col, mask=col < MASK_COLS, other=0)
+            flag = tl.load(
+                MASK + batch.to(tl.int64) * stride_mb + head * stride_mh + tile * stride_mr + col,
+                mask=col < MASK_COLS,
+                other=0,
+            )
             active = flag != 0
         if active:
             m_i, l_i, acc = _fp8_step(
-                q, row_scale, q_pos, m_i, l_i, acc, n0, kv_len, block_row, KC, VC, KSCALE,
-                stride_kb, stride_ks, stride_kh, stride_vb, stride_vs, stride_vh,
-                stride_ksc_b, stride_ksc_s, stride_ksc_h, stride_ksc_t,
-                kv_head, DQ, DV, BS, BN, K_PER_TOKEN, False,
+                q,
+                row_scale,
+                q_pos,
+                m_i,
+                l_i,
+                acc,
+                n0,
+                kv_len,
+                block_row,
+                KC,
+                VC,
+                KSCALE,
+                stride_kb,
+                stride_ks,
+                stride_kh,
+                stride_vb,
+                stride_vs,
+                stride_vh,
+                stride_ksc_b,
+                stride_ksc_s,
+                stride_ksc_h,
+                stride_ksc_t,
+                kv_head,
+                DQ,
+                DV,
+                BS,
+                BN,
+                K_PER_TOKEN,
+                False,
             )
     for n0 in range(full_end, hi, BN):
         active = True
         if HAS_MASK:
             col = n0 // 128
-            flag = tl.load(MASK + batch.to(tl.int64) * stride_mb + head * stride_mh + tile * stride_mr + col, mask=col < MASK_COLS, other=0)
+            flag = tl.load(
+                MASK + batch.to(tl.int64) * stride_mb + head * stride_mh + tile * stride_mr + col,
+                mask=col < MASK_COLS,
+                other=0,
+            )
             active = flag != 0
         if active:
             m_i, l_i, acc = _fp8_step(
-                q, row_scale, q_pos, m_i, l_i, acc, n0, kv_len, block_row, KC, VC, KSCALE,
-                stride_kb, stride_ks, stride_kh, stride_vb, stride_vs, stride_vh,
-                stride_ksc_b, stride_ksc_s, stride_ksc_h, stride_ksc_t,
-                kv_head, DQ, DV, BS, BN, K_PER_TOKEN, True,
+                q,
+                row_scale,
+                q_pos,
+                m_i,
+                l_i,
+                acc,
+                n0,
+                kv_len,
+                block_row,
+                KC,
+                VC,
+                KSCALE,
+                stride_kb,
+                stride_ks,
+                stride_kh,
+                stride_vb,
+                stride_vs,
+                stride_vh,
+                stride_ksc_b,
+                stride_ksc_s,
+                stride_ksc_h,
+                stride_ksc_t,
+                kv_head,
+                DQ,
+                DV,
+                BS,
+                BN,
+                K_PER_TOKEN,
+                True,
             )
     if K_PER_TOKEN:
         v_scale = tl.load(VSCALE + kv_head)
@@ -190,7 +285,18 @@ def _attn_kvcache_prefill_fp8_kernel(
 
 
 def attention_kvcache_prefill_fp8_async(
-    q, kcache, vcache, qscale, kscale, vscale, cu_seqlens_q, block_ids, kv_lens, max_seqlens_q, k_per_token, out,
+    q,
+    kcache,
+    vcache,
+    qscale,
+    kscale,
+    vscale,
+    cu_seqlens_q,
+    block_ids,
+    kv_lens,
+    max_seqlens_q,
+    k_per_token,
+    out,
     block_mask=None,
 ):
     from .prefill import pick_config

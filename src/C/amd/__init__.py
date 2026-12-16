@@ -38,7 +38,21 @@ _library = torch.library.Library("hpc", "FRAGMENT")
 
 
 def register():
-    for entry in (activation, attention, normalization, gemm, allreduce_ops, moe, group_gemm, ihc, rope, sampler, stem, topk, unsupported):
+    for entry in (
+        activation,
+        attention,
+        normalization,
+        gemm,
+        allreduce_ops,
+        moe,
+        group_gemm,
+        ihc,
+        rope,
+        sampler,
+        stem,
+        topk,
+        unsupported,
+    ):
         entry.register(_library)
     _library.define("version() -> str")
     _library.impl("version", lambda: version, "CompositeExplicitAutograd")

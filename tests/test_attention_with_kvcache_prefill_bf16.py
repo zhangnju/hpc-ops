@@ -196,19 +196,44 @@ def _paged_case(q_lens, kv_lens, hq, hkv, dq, dv, block_size, layout="NHD", seed
     row = 0
     for i, (ql, kl) in enumerate(zip(q_lens, kv_lens)):
         pages = table[i, : blocks[i]].long()
-        k = kc[pages].reshape(-1, hkv, dq)[:kl].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
-        v = vc[pages].reshape(-1, hkv, dv)[:kl].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        k = (
+            kc[pages]
+            .reshape(-1, hkv, dq)[:kl]
+            .float()
+            .transpose(0, 1)
+            .repeat_interleave(hq // hkv, 0)
+        )
+        v = (
+            vc[pages]
+            .reshape(-1, hkv, dv)[:kl]
+            .float()
+            .transpose(0, 1)
+            .repeat_interleave(hq // hkv, 0)
+        )
         qi = q[row : row + ql].float().transpose(0, 1)
         s = qi @ k.transpose(1, 2) / math.sqrt(dq)
-        mask = torch.arange(kl, device="cuda")[None, :] > (kl - ql + torch.arange(ql, device="cuda"))[:, None]
-        ref[row : row + ql] = (F.softmax(s.masked_fill(mask, float("-inf")), -1) @ v).transpose(0, 1)
+        mask = (
+            torch.arange(kl, device="cuda")[None, :]
+            > (kl - ql + torch.arange(ql, device="cuda"))[:, None]
+        )
+        ref[row : row + ql] = (F.softmax(s.masked_fill(mask, float("-inf")), -1) @ v).transpose(
+            0, 1
+        )
         row += ql
     return out, ref, (q, kc, vc, cu, table, kv)
 
 
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
 @pytest.mark.parametrize("block_size", [16, 32, 64, 128, 48])
-@pytest.mark.parametrize("q_lens,kv_lens", [([1], [1]), ([1, 1, 1], [500, 17, 1025]), ([100, 7], [300, 7]), ([64, 130, 1], [64, 1000, 129])])
+@pytest.mark.parametrize(
+    "q_lens,kv_lens",
+    [
+        ([1], [1]),
+        ([1, 1, 1], [500, 17, 1025]),
+        ([100, 7], [300, 7]),
+        ([64, 130, 1], [64, 1000, 129]),
+    ],
+)
 def test_kvcache_prefill_layouts_block_sizes_and_lengths(layout, block_size, q_lens, kv_lens):
     out, ref, _ = _paged_case(q_lens, kv_lens, 8, 2, 128, 128, block_size, layout)
     assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
@@ -231,8 +256,12 @@ def test_kvcache_prefill_without_prefix_equals_dense_prefill():
     q_lens = [96, 40, 1]
     out, _, (q, kc, vc, cu, table, kv) = _paged_case(q_lens, q_lens, 8, 2, 128, 128, 16)
     blocks = [(n + 15) // 16 for n in q_lens]
-    k = torch.cat([kc[table[i, : blocks[i]].long()].reshape(-1, 2, 128)[: q_lens[i]] for i in range(3)])
-    v = torch.cat([vc[table[i, : blocks[i]].long()].reshape(-1, 2, 128)[: q_lens[i]] for i in range(3)])
+    k = torch.cat(
+        [kc[table[i, : blocks[i]].long()].reshape(-1, 2, 128)[: q_lens[i]] for i in range(3)]
+    )
+    v = torch.cat(
+        [vc[table[i, : blocks[i]].long()].reshape(-1, 2, 128)[: q_lens[i]] for i in range(3)]
+    )
     dense = hpc.attention_prefill_bf16(q, k, v, kv, cu, max(q_lens))
     assert torch.equal(out, dense)
 

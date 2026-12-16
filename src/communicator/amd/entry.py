@@ -85,7 +85,10 @@ class MulticastCommunicator:
         else:
             store = _rendezvous_store(rank, world_size, comm_name)
             dist.init_process_group(
-                "nccl", store=store, rank=rank, world_size=world_size,
+                "nccl",
+                store=store,
+                rank=rank,
+                world_size=world_size,
                 device_id=torch.device("cuda", device_id),
             )
             self._owns_group = True
@@ -119,7 +122,9 @@ class MulticastCommunicator:
         tensors = {}
         for peer, (rebuild, args) in enumerate(shared):
             tensors[peer] = local if peer == self._rank else rebuild(*args)
-        tensors[-1] = torch.zeros(nbytes, dtype=torch.uint8, device=device)  # no multicast mapping on AMD
+        tensors[-1] = torch.zeros(
+            nbytes, dtype=torch.uint8, device=device
+        )  # no multicast mapping on AMD
         self._buffers.append(tensors)
         self.Barrier()
         return tensors
@@ -128,7 +133,9 @@ class MulticastCommunicator:
 def world_group(rank, world_size):
     """The process group the fused ops communicate on, checked against the caller's rank."""
     if not dist.is_initialized():
-        raise RuntimeError("create an hpc.MulticastCommunicator before using the fused allreduce ops")
+        raise RuntimeError(
+            "create an hpc.MulticastCommunicator before using the fused allreduce ops"
+        )
     if dist.get_world_size() != world_size or dist.get_rank() != rank:
         raise RuntimeError(
             f"rank/world_size ({rank}/{world_size}) do not match the communicator "

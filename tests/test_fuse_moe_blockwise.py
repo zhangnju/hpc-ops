@@ -371,7 +371,11 @@ def _fast_ref(a, rank_ep, shared=None):
             if not 0 <= e < num_expert:
                 continue
             xd = _dequant_rows(x[t : t + 1], xs[t : t + 1]).reshape(1, hidden)
-            ws = a["gate_up_weight_scale"][e][:, : hidden // 128].repeat_interleave(128, 0).repeat_interleave(128, 1)
+            ws = (
+                a["gate_up_weight_scale"][e][:, : hidden // 128]
+                .repeat_interleave(128, 0)
+                .repeat_interleave(128, 1)
+            )
             h = (xd @ (a["gate_up_weight"][e].float() * ws).t()).to(torch.bfloat16).float()
             gate, up = h[:, :inter], h[:, inter:]
             act = gate / (1 + (-gate).exp()) * up
@@ -379,7 +383,11 @@ def _fast_ref(a, rank_ep, shared=None):
             sc = blocks.abs().amax(-1) / 448
             q = (blocks / (sc.unsqueeze(-1) + 1e-8)).reshape(1, inter).to(torch.float8_e4m3fn)
             qd = _dequant_rows(q, sc).reshape(1, inter)
-            ws2 = a["down_weight_scale"][e][:, : inter // 128].repeat_interleave(128, 0).repeat_interleave(128, 1)
+            ws2 = (
+                a["down_weight_scale"][e][:, : inter // 128]
+                .repeat_interleave(128, 0)
+                .repeat_interleave(128, 1)
+            )
             out = (qd @ (a["down_weight"][e].float() * ws2).t()).to(torch.bfloat16).float()
             y[t] += out[0] * a["topk_scale"][t, k]
     if shared is not None:
@@ -395,10 +403,13 @@ def _blockwise_inputs(num_seq, num_topk, hidden, inter, num_expert, seed=0):
         x=(torch.randn((num_seq, hidden), device="cuda") / 4).to(fp8),
         x_scale=torch.rand((num_seq, hidden // 128), device="cuda") + 0.5,
         gate_up_weight=(torch.randn((num_expert, 2 * inter, hidden), device="cuda") / 4).to(fp8),
-        gate_up_weight_scale=torch.rand((num_expert, 2 * inter // 128, pad(hidden)), device="cuda") + 0.5,
+        gate_up_weight_scale=torch.rand((num_expert, 2 * inter // 128, pad(hidden)), device="cuda")
+        + 0.5,
         down_weight=(torch.randn((num_expert, hidden, inter), device="cuda") / 4).to(fp8),
         down_weight_scale=torch.rand((num_expert, hidden // 128, pad(inter)), device="cuda") + 0.5,
-        topk_ids=torch.randint(0, num_expert, (num_seq, num_topk), dtype=torch.int32, device="cuda"),
+        topk_ids=torch.randint(
+            0, num_expert, (num_seq, num_topk), dtype=torch.int32, device="cuda"
+        ),
         topk_scale=torch.rand((num_seq, num_topk), device="cuda") / num_topk,
     )
 
@@ -419,7 +430,9 @@ def test_fuse_moe_blockwise_shapes(num_seq, num_topk, hidden, inter, path):
 
 def test_fuse_moe_blockwise_expert_parallel_and_shared_output():
     a = _blockwise_inputs(24, 4, 256, 256, 4)
-    a["topk_ids"] = torch.randint(0, 16, (24, 4), dtype=torch.int32, device="cuda")  # 4 ranks x 4 experts
+    a["topk_ids"] = torch.randint(
+        0, 16, (24, 4), dtype=torch.int32, device="cuda"
+    )  # 4 ranks x 4 experts
     shared = torch.randn((24, 256), device="cuda").to(torch.bfloat16)
     for rank in range(4):
         got = hpc.fuse_moe_blockwise(**a, rank_ep=rank, num_expert_total=16, shared_output=shared)
@@ -454,8 +467,13 @@ def test_fuse_moe_blockwise_rejects_bad_arguments():
     with pytest.raises(RuntimeError):
         hpc.fuse_moe_blockwise(**{**a, "x_scale": a["x_scale"][:, :0].contiguous()}, **kwargs)
     with pytest.raises(RuntimeError):
-        hpc.fuse_moe_blockwise(**{**a, "gate_up_weight_scale": a["gate_up_weight_scale"][:, :, :1].contiguous()}, **kwargs)
+        hpc.fuse_moe_blockwise(
+            **{**a, "gate_up_weight_scale": a["gate_up_weight_scale"][:, :, :1].contiguous()},
+            **kwargs
+        )
     with pytest.raises(RuntimeError):
         hpc.fuse_moe_blockwise(**{**a, "topk_ids": a["topk_ids"].long()}, **kwargs)
     with pytest.raises(RuntimeError):
-        hpc.fuse_moe_blockwise(**{**a, "down_weight": a["down_weight"][:, :, :64].contiguous()}, **kwargs)
+        hpc.fuse_moe_blockwise(
+            **{**a, "down_weight": a["down_weight"][:, :, :64].contiguous()}, **kwargs
+        )

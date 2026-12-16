@@ -145,7 +145,9 @@ def rope_norm_store_kv_fp8(
     check_tensor(kvcache_indices, qkv, torch.int32, "kvcache_indices")
     check_tensor(k_scale, qkv, torch.float32, "k_scale")
     check_tensor(v_scale, qkv, torch.float32, "v_scale")
-    require(k_scale.numel() == 1 and v_scale.numel() == 1, "k_scale and v_scale must contain 1 element")
+    require(
+        k_scale.numel() == 1 and v_scale.numel() == 1, "k_scale and v_scale must contain 1 element"
+    )
     require(quant_policy in (1, 2), "quant_policy must be 1 or 2")
     require(
         qkv.ndim == 2 and cos_sin.ndim == 2 and cos_sin.shape[1] == 128,
@@ -166,20 +168,30 @@ def rope_norm_store_kv_fp8(
             and cache.stride(0) >= cache.shape[1] * cache.stride(1),
             "KV cache rows must be contiguous and non-overlapping",
         )
-    require(kcache.shape == vcache.shape and kcache.shape[1] > 0, "K/V cache shapes must match and block_size must be positive")
+    require(
+        kcache.shape == vcache.shape and kcache.shape[1] > 0,
+        "K/V cache shapes must match and block_size must be positive",
+    )
     requests = num_seqlen_per_req.shape[0]
     require(
-        q_index.shape == (requests + 1,) and kvcache_indices.shape[0] == requests
+        q_index.shape == (requests + 1,)
+        and kvcache_indices.shape[0] == requests
         and (requests == 0 or kvcache_indices.shape[1] > 0),
         "request metadata shapes do not match",
     )
     kv_heads = kcache.shape[2]
     require(kv_heads > 0 and qkv.shape[1] % 128 == 0, "invalid QKV width")
     q_heads = qkv.shape[1] // 128 - 2 * kv_heads
-    require((q_heads, kv_heads) in ((8, 1), (64, 8)), "supported (Q heads, KV heads) are (8,1) and (64,8)")
+    require(
+        (q_heads, kv_heads) in ((8, 1), (64, 8)),
+        "supported (Q heads, KV heads) are (8,1) and (64,8)",
+    )
     require(qk_norm_policy in (0, 1, 2), "qk_norm_policy must be 0, 1 or 2")
     if qk_norm_policy:
-        require(q_norm_weight is not None and k_norm_weight is not None, "Q/K norm weights are required for qk_norm_policy != 0")
+        require(
+            q_norm_weight is not None and k_norm_weight is not None,
+            "Q/K norm weights are required for qk_norm_policy != 0",
+        )
         for weight in (q_norm_weight, k_norm_weight):
             check_tensor(weight, qkv, torch.float32, "norm weight")
             require(weight.shape == (128,), "norm weight must have shape [128]")
@@ -192,7 +204,11 @@ def rope_norm_store_kv_fp8(
     rows = qkv.shape[0]
     device = qkv.device
     q = out_q if out_q is not None else torch.empty((rows, q_heads, 128), device=device, dtype=fp8)
-    for name, output, heads in (("out_q", q, q_heads), ("out_k", out_k, kv_heads), ("out_v", out_v, kv_heads)):
+    for name, output, heads in (
+        ("out_q", q, q_heads),
+        ("out_k", out_k, kv_heads),
+        ("out_v", out_v, kv_heads),
+    ):
         if output is not None:
             check_tensor(output, qkv, fp8, name)
             require(output.shape == (rows, heads, 128), f"{name} has an invalid shape")
@@ -201,16 +217,34 @@ def rope_norm_store_kv_fp8(
     if quant_policy == 1:
         if is_prefill:
             scale_pad = (int(max_seqlens) + 127) // 128 * 128
-            q_scale = torch.empty((requests, q_heads, scale_pad), device=device, dtype=torch.float32)
+            q_scale = torch.empty(
+                (requests, q_heads, scale_pad), device=device, dtype=torch.float32
+            )
         else:
             q_scale = torch.empty((rows, q_heads), device=device, dtype=torch.float32)
     split_k_flag = torch.zeros((requests, kv_heads), device=device, dtype=torch.int32)
     rope_norm_store_kv_async(
-        kcache, vcache, qkv, cos_sin, num_seqlen_per_req, q_index, kvcache_indices,
-        q_norm_weight, k_norm_weight, q, out_k, out_v, qk_norm_policy,
-        quant=quant_policy, is_prefill=bool(is_prefill),
+        kcache,
+        vcache,
+        qkv,
+        cos_sin,
+        num_seqlen_per_req,
+        q_index,
+        kvcache_indices,
+        q_norm_weight,
+        k_norm_weight,
+        q,
+        out_k,
+        out_v,
+        qk_norm_policy,
+        quant=quant_policy,
+        is_prefill=bool(is_prefill),
         q_scale=q_scale,
-        q_scale_inv=q_scale_inv, k_scale=k_scale, v_scale=v_scale, upper_max=limit, scale_pad=scale_pad,
+        q_scale_inv=q_scale_inv,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        upper_max=limit,
+        scale_pad=scale_pad,
     )
     return q, q_scale, split_k_flag
 
@@ -224,4 +258,3 @@ def register(library):
         library.define(schema)
         name = schema.split("(", 1)[0]
         library.impl(name, implementations[name], "CUDA")
-

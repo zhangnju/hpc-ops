@@ -92,7 +92,11 @@ def _decode_split_fp8_kernel(
         pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
         slot = (offs_n % BS).to(tl.int64)
         k_rows = tl.load(
-            KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :],
+            KC
+            + pages[:, None] * stride_kb
+            + slot[:, None] * stride_ks
+            + kv_head * stride_kh
+            + offs_dq[None, :],
             mask=in_range[:, None],
             other=0.0,
         )
@@ -118,7 +122,11 @@ def _decode_split_fp8_kernel(
         alpha = tl.math.exp2(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(
-            VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :],
+            VC
+            + pages[:, None] * stride_vb
+            + slot[:, None] * stride_vs
+            + kv_head * stride_vh
+            + offs_dv[None, :],
             mask=in_range[:, None],
             other=0.0,
         )
@@ -131,8 +139,20 @@ def _decode_split_fp8_kernel(
 
 
 def attention_decode_fp8_async(
-    q, kcache, vcache, block_size, qscale, kscale, vscale, block_ids, num_seq_kvcache, mtp,
-    new_kv_included, splitk, k_per_token, out,
+    q,
+    kcache,
+    vcache,
+    block_size,
+    qscale,
+    kscale,
+    vscale,
+    block_ids,
+    num_seq_kvcache,
+    mtp,
+    new_kv_included,
+    splitk,
+    k_per_token,
+    out,
 ):
     total, hq, dq = q.shape
     hkv, dv = kcache.shape[2], vcache.shape[3]
@@ -154,14 +174,59 @@ def attention_decode_fp8_async(
     kss = kscale.stride() if k_per_token else (0, 0, 0, 0)
     with torch.cuda.device(device):
         _decode_split_fp8_kernel[(splits, hkv, num_batch)](
-            q, kcache, vcache, block_ids, num_seq_kvcache, qscale, kscale,
-            part_acc, part_m, part_l, (1.0 / math.sqrt(dq)) * _LOG2E,
-            block_ids.stride(0), kcache.stride(0), kcache.stride(1), kcache.stride(2),
-            vcache.stride(0), vcache.stride(1), vcache.stride(2), qscale.stride(0), qscale.stride(1), kss[0], kss[1], kss[2],
-            extra, hq, hkv, dq, dv, block_size, ntok, bm, bn, chunk, splits, k_per_token,
-            num_warps=warps, num_stages=stages,
+            q,
+            kcache,
+            vcache,
+            block_ids,
+            num_seq_kvcache,
+            qscale,
+            kscale,
+            part_acc,
+            part_m,
+            part_l,
+            (1.0 / math.sqrt(dq)) * _LOG2E,
+            block_ids.stride(0),
+            kcache.stride(0),
+            kcache.stride(1),
+            kcache.stride(2),
+            vcache.stride(0),
+            vcache.stride(1),
+            vcache.stride(2),
+            qscale.stride(0),
+            qscale.stride(1),
+            kss[0],
+            kss[1],
+            kss[2],
+            extra,
+            hq,
+            hkv,
+            dq,
+            dv,
+            block_size,
+            ntok,
+            bm,
+            bn,
+            chunk,
+            splits,
+            k_per_token,
+            num_warps=warps,
+            num_stages=stages,
         )
         _decode_combine_kernel[(hkv, num_batch)](
-            part_acc, part_m, part_l, num_seq_kvcache, out, extra, vscale,
-            hq, hkv, dv, ntok, bm, chunk, splits, 2 if k_per_token else 1, num_warps=4,
+            part_acc,
+            part_m,
+            part_l,
+            num_seq_kvcache,
+            out,
+            extra,
+            vscale,
+            hq,
+            hkv,
+            dv,
+            ntok,
+            bm,
+            chunk,
+            splits,
+            2 if k_per_token else 1,
+            num_warps=4,
         )

@@ -24,10 +24,15 @@ def gemm_bf16xfp32(x, w_high, w_low, scale, use_fp32_output, use_splitk, split_f
     check_bf16(x, x, "x")
     check_bf16(w_high, x, "w_high")
     check_bf16(w_low, x, "w_low")
-    require(x.ndim == 2 and w_high.ndim == 2 and w_high.shape == w_low.shape, "expected x [m,k] and w_high/w_low [n,k]")
+    require(
+        x.ndim == 2 and w_high.ndim == 2 and w_high.shape == w_low.shape,
+        "expected x [m,k] and w_high/w_low [n,k]",
+    )
     require(x.shape[1] == w_high.shape[1], "x and the weights must share k")
     m, n = x.shape[0], w_high.shape[0]
-    out = torch.empty((m, n), device=x.device, dtype=torch.float32 if use_fp32_output else torch.bfloat16)
+    out = torch.empty(
+        (m, n), device=x.device, dtype=torch.float32 if use_fp32_output else torch.bfloat16
+    )
     gemm_bf16xfp32_async(x, w_high, w_low, scale, bool(use_fp32_output), out)
     return out
 

@@ -233,7 +233,9 @@ def _moe_inputs(num_seq, num_topk, hidden, inter, num_expert, seed=0):
         gate_up_scale=torch.rand((num_expert,), device="cuda") * 0.02 + 0.01,
         down_scale=torch.rand((num_expert,), device="cuda") * 0.02 + 0.01,
         act_and_mul_scale=torch.rand((1,), device="cuda") + 0.5,
-        topk_ids=torch.randint(0, num_expert, (num_seq, num_topk), dtype=torch.int32, device="cuda"),
+        topk_ids=torch.randint(
+            0, num_expert, (num_seq, num_topk), dtype=torch.int32, device="cuda"
+        ),
         topk_scale=torch.rand((num_seq, num_topk), device="cuda") / num_topk,
     )
 
@@ -250,8 +252,15 @@ def test_fuse_moe_shapes(num_seq, num_topk, hidden, inter):
     a = _moe_inputs(num_seq, num_topk, hidden, inter, num_expert)
     got = hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=num_expert)
     ref = naive_fuse_moe_pertensor_fp8(
-        a["x"], a["gate_up_weight"], a["down_weight"], a["gate_up_scale"], a["down_scale"],
-        a["act_and_mul_scale"], a["topk_ids"], a["topk_scale"], 0,
+        a["x"],
+        a["gate_up_weight"],
+        a["down_weight"],
+        a["gate_up_scale"],
+        a["down_scale"],
+        a["act_and_mul_scale"],
+        a["topk_ids"],
+        a["topk_scale"],
+        0,
     )
     _check(got, ref)
 
@@ -271,7 +280,9 @@ def test_fuse_moe_everything_routed_to_other_ranks():
     shared = torch.randn((16, 128), device="cuda").to(torch.bfloat16)
     zeros = hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=16)
     assert torch.count_nonzero(zeros) == 0
-    with_shared = hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=16, shared_output=shared)
+    with_shared = hpc.fuse_moe_pertensor_fp8(
+        **a, rank_ep=0, num_expert_total=16, shared_output=shared
+    )
     assert torch.equal(with_shared, shared)
 
 
@@ -282,8 +293,15 @@ def test_fuse_moe_unused_experts_and_output_buffer():
     got = hpc.fuse_moe(**a, rank_ep=0, num_expert_total=32, output=out)
     assert got.data_ptr() == out.data_ptr()
     ref = naive_fuse_moe_pertensor_fp8(
-        a["x"], a["gate_up_weight"], a["down_weight"], a["gate_up_scale"], a["down_scale"],
-        a["act_and_mul_scale"], a["topk_ids"], a["topk_scale"], 0,
+        a["x"],
+        a["gate_up_weight"],
+        a["down_weight"],
+        a["gate_up_scale"],
+        a["down_scale"],
+        a["act_and_mul_scale"],
+        a["topk_ids"],
+        a["topk_scale"],
+        0,
     )
     _check(out, ref)
 
@@ -302,8 +320,15 @@ def test_fuse_moe_cuda_graph_replay_with_new_routing():
     graph.replay()
     torch.cuda.synchronize()
     ref = naive_fuse_moe_pertensor_fp8(
-        a["x"], a["gate_up_weight"], a["down_weight"], a["gate_up_scale"], a["down_scale"],
-        a["act_and_mul_scale"], a["topk_ids"], a["topk_scale"], 0,
+        a["x"],
+        a["gate_up_weight"],
+        a["down_weight"],
+        a["gate_up_scale"],
+        a["down_scale"],
+        a["act_and_mul_scale"],
+        a["topk_ids"],
+        a["topk_scale"],
+        0,
     )
     _check(out, ref)
 
@@ -316,8 +341,12 @@ def test_fuse_moe_rejects_bad_arguments():
     with pytest.raises(RuntimeError):
         hpc.fuse_moe_pertensor_fp8(**{**a, "topk_ids": a["topk_ids"].long()}, **kwargs)
     with pytest.raises(RuntimeError):
-        hpc.fuse_moe_pertensor_fp8(**{**a, "gate_up_scale": a["gate_up_scale"][:2].contiguous()}, **kwargs)
+        hpc.fuse_moe_pertensor_fp8(
+            **{**a, "gate_up_scale": a["gate_up_scale"][:2].contiguous()}, **kwargs
+        )
     with pytest.raises(RuntimeError):
-        hpc.fuse_moe_pertensor_fp8(**{**a, "down_weight": a["down_weight"][:, :, :64].contiguous()}, **kwargs)
+        hpc.fuse_moe_pertensor_fp8(
+            **{**a, "down_weight": a["down_weight"][:, :, :64].contiguous()}, **kwargs
+        )
     with pytest.raises(RuntimeError):
         hpc.fuse_moe_pertensor_fp8(**a, rank_ep=0, num_expert_total=0)

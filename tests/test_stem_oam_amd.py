@@ -43,7 +43,16 @@ def _cache(batch, kv_lens, hkv, block_size, mode, seed=0, layout="NHD"):
         k_tok = raw.permute(0, 1, 3, 2).reshape(pool, block_size, hkv)
         vscale = torch.rand(hkv, device="cuda") + 0.5
         v_head = vscale
-    return k8, v8, kscale, vscale, k_tok, v_head, table, torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
+    return (
+        k8,
+        v8,
+        kscale,
+        vscale,
+        k_tok,
+        v_head,
+        table,
+        torch.tensor(kv_lens, dtype=torch.int32, device="cuda"),
+    )
 
 
 def ref_prep_kv(k8, v8, k_tok, v_head, table, kv_lens, lambda_mag):
@@ -61,7 +70,9 @@ def ref_prep_kv(k8, v8, k_tok, v_head, table, kv_lens, lambda_mag):
         k = torch.nn.functional.pad(k, (0, 0, 0, 0, 0, pad))  # zeros past the end
         v = torch.nn.functional.pad(v, (0, 0, 0, 0, 0, pad))
         for h in range(hkv):
-            groups = k[:, h].reshape(nb, BLOCK // STRIDE, STRIDE, 128).sum(1)  # [nb, 16, 128] over row = g + 16 s
+            groups = (
+                k[:, h].reshape(nb, BLOCK // STRIDE, STRIDE, 128).sum(1)
+            )  # [nb, 16, 128] over row = g + 16 s
             kflat[b, h, :nb] = groups.flip(1).reshape(nb, -1)  # reversed group order
             down = v[:, h].norm(dim=-1).reshape(-1, STRIDE).max(1).values  # [nb * 8]
             logs = torch.log(down + 1e-6)
@@ -81,9 +92,15 @@ def ref_logits(qflat, kflat, vbias, q_lens, kv_lens, causal):
         offset = (kv_lens[b] - q_lens[b] + BLOCK - 1) // BLOCK
         for h in range(hq):
             g = h // (hq // hkv)
-            val = qflat[b, h, :nq].float() @ kflat[b, g, :nk].float().t() / 64 + vbias[b, g, :nk][None, :]
+            val = (
+                qflat[b, h, :nq].float() @ kflat[b, g, :nk].float().t() / 64
+                + vbias[b, g, :nk][None, :]
+            )
             if causal:
-                allowed = torch.arange(nq, device="cuda")[:, None] + offset >= torch.arange(nk, device="cuda")[None, :]
+                allowed = (
+                    torch.arange(nq, device="cuda")[:, None] + offset
+                    >= torch.arange(nk, device="cuda")[None, :]
+                )
                 val = val.masked_fill(~allowed, float("-inf"))
             out[b, h, :nq, :nk] = val
     return out
@@ -95,12 +112,26 @@ def ref_logits(qflat, kflat, vbias, q_lens, kv_lens, causal):
 @pytest.mark.parametrize("kv_lens", [[300], [1, 127, 128, 129], [1000, 17, 512]])
 def test_prep_paged_kv_matches_reference(mode, block_size, layout, kv_lens):
     hkv = 2
-    k8, v8, kscale, vscale, k_tok, v_head, table, kv = _cache(len(kv_lens), kv_lens, hkv, block_size, mode, layout=layout)
-    quant = hpc.QuantType.QPERTOKEN_PERHEAD_KPERTENSOR_VPERTENSOR if mode == "tensor" else hpc.QuantType.QPERTOKEN_PERHEAD_KPERTOKEN_PERHEAD_VPERHEAD
-    ks_arg = kscale.view(FP8) if mode == "token" and block_size == 64 else kscale  # byte view or plain fp32
-    kflat, vbias = hpc.stem_oam_prep_paged_kv(k8, v8, ks_arg, vscale, table, kv, 0.3, 128, 16, quant)
+    k8, v8, kscale, vscale, k_tok, v_head, table, kv = _cache(
+        len(kv_lens), kv_lens, hkv, block_size, mode, layout=layout
+    )
+    quant = (
+        hpc.QuantType.QPERTOKEN_PERHEAD_KPERTENSOR_VPERTENSOR
+        if mode == "tensor"
+        else hpc.QuantType.QPERTOKEN_PERHEAD_KPERTOKEN_PERHEAD_VPERHEAD
+    )
+    ks_arg = (
+        kscale.view(FP8) if mode == "token" and block_size == 64 else kscale
+    )  # byte view or plain fp32
+    kflat, vbias = hpc.stem_oam_prep_paged_kv(
+        k8, v8, ks_arg, vscale, table, kv, 0.3, 128, 16, quant
+    )
     want_k, want_b = ref_prep_kv(k8, v8, k_tok, v_head, table, kv_lens, 0.3)
-    assert kflat.shape == want_k.shape and kflat.dtype == torch.bfloat16 and vbias.dtype == torch.float32
+    assert (
+        kflat.shape == want_k.shape
+        and kflat.dtype == torch.bfloat16
+        and vbias.dtype == torch.float32
+    )
     for b, n in enumerate(kv_lens):
         nb = (n + BLOCK - 1) // BLOCK
         assert torch.allclose(kflat[b, :, :nb].float(), want_k[b, :, :nb], rtol=0.02, atol=0.05)
@@ -115,7 +146,9 @@ def test_prep_varlen_q_matches_reference(q_lens):
     q8 = torch.randn((total, hq, 128), device="cuda").to(FP8)
     qscale = torch.rand((len(q_lens), hq, pad), device="cuda") + 0.1
     lens = torch.tensor(q_lens, dtype=torch.int32, device="cuda")
-    cu = torch.cat([torch.zeros(1, dtype=torch.int32, device="cuda"), lens.cumsum(0).to(torch.int32)])
+    cu = torch.cat(
+        [torch.zeros(1, dtype=torch.int32, device="cuda"), lens.cumsum(0).to(torch.int32)]
+    )
     qflat = hpc.stem_oam_prep_varlen_q(q8, qscale, lens, cu, 128, 16)
     nb_max = (max(q_lens) + 127) // 128
     assert qflat.shape == (len(q_lens), hq, nb_max, STRIDE * 128) and qflat.dtype == torch.bfloat16
@@ -123,13 +156,17 @@ def test_prep_varlen_q_matches_reference(q_lens):
         nb = (n + 127) // 128
         rows = q8[int(cu[b]) : int(cu[b]) + n].float() * qscale[b, :, :n].t().unsqueeze(-1)
         rows = torch.nn.functional.pad(rows, (0, 0, 0, 0, 0, nb * 128 - n))
-        want = rows.permute(1, 0, 2).reshape(hq, nb, 8, 16, 128).sum(2).reshape(hq, nb, -1)  # natural group order
+        want = (
+            rows.permute(1, 0, 2).reshape(hq, nb, 8, 16, 128).sum(2).reshape(hq, nb, -1)
+        )  # natural group order
         assert torch.allclose(qflat[b, :, :nb].float(), want, rtol=0.02, atol=0.05)
 
 
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("hq,hkv", [(4, 1), (8, 2), (4, 4)])
-@pytest.mark.parametrize("q_lens,kv_lens", [([300], [300]), ([128, 40], [1000, 40]), ([1, 129, 256], [500, 129, 256])])
+@pytest.mark.parametrize(
+    "q_lens,kv_lens", [([300], [300]), ([128, 40], [1000, 40]), ([1, 129, 256], [500, 129, 256])]
+)
 def test_oam_gemm_matches_reference_with_masks(causal, hq, hkv, q_lens, kv_lens):
     torch.manual_seed(2)
     b = len(q_lens)
@@ -167,12 +204,25 @@ def test_stem_oam_rejects_bad_arguments():
     k8, v8, kscale, vscale, k_tok, v_head, table, kv = _cache(1, [300], 1, 64, "tensor")
     q = torch.randn((2, 4, 128), device="cuda").to(FP8)
     with pytest.raises(RuntimeError):
-        hpc.stem_oam_prep_paged_kv(k8, v8, kscale, vscale, table, kv, 0.3, 64, 16)  # unsupported block size
+        hpc.stem_oam_prep_paged_kv(
+            k8, v8, kscale, vscale, table, kv, 0.3, 64, 16
+        )  # unsupported block size
     with pytest.raises(RuntimeError):
-        hpc.stem_oam_prep_paged_kv(k8.to(torch.bfloat16), v8, kscale, vscale, table, kv, 0.3, 128, 16)
+        hpc.stem_oam_prep_paged_kv(
+            k8.to(torch.bfloat16), v8, kscale, vscale, table, kv, 0.3, 128, 16
+        )
     with pytest.raises(RuntimeError):
         hpc.stem_oam_prep_paged_kv(k8, v8, kscale, vscale, table, kv.long(), 0.3, 128, 16)
     with pytest.raises(RuntimeError):
         hpc.stem_oam_prep_varlen_q(q, torch.ones((1, 4, 128), device="cuda"), kv[:0], kv, 128, 16)
     with pytest.raises(RuntimeError):
-        hpc.stem_oam_gemm(torch.zeros((1, 4, 1, 1024), device="cuda").to(torch.bfloat16), torch.zeros((1, 1, 1, 1024), device="cuda").to(torch.bfloat16), torch.zeros((1, 1, 1), device="cuda"), kv, kv, 128, 16, True)
+        hpc.stem_oam_gemm(
+            torch.zeros((1, 4, 1, 1024), device="cuda").to(torch.bfloat16),
+            torch.zeros((1, 1, 1, 1024), device="cuda").to(torch.bfloat16),
+            torch.zeros((1, 1, 1), device="cuda"),
+            kv,
+            kv,
+            128,
+            16,
+            True,
+        )

@@ -259,16 +259,35 @@ def _decode_case(num_batch, ntok, kv_before, hq, hkv, dim, block_size, layout="N
     for i, n in enumerate(blocks):
         table[i, :n] = perm[used : used + n]
         used += n
-    q = (torch.randn((num_batch * ntok, hq, dim), device="cuda") / math.sqrt(dim)).to(torch.bfloat16)
+    q = (torch.randn((num_batch * ntok, hq, dim), device="cuda") / math.sqrt(dim)).to(
+        torch.bfloat16
+    )
     ref = torch.zeros((num_batch * ntok, hq, dim), device="cuda")
     for i in range(num_batch):
         pages = table[i, : blocks[i]].long()
-        k = kc[pages].reshape(-1, hkv, dim)[: totals[i]].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
-        v = vc[pages].reshape(-1, hkv, dim)[: totals[i]].float().transpose(0, 1).repeat_interleave(hq // hkv, 0)
+        k = (
+            kc[pages]
+            .reshape(-1, hkv, dim)[: totals[i]]
+            .float()
+            .transpose(0, 1)
+            .repeat_interleave(hq // hkv, 0)
+        )
+        v = (
+            vc[pages]
+            .reshape(-1, hkv, dim)[: totals[i]]
+            .float()
+            .transpose(0, 1)
+            .repeat_interleave(hq // hkv, 0)
+        )
         qi = q[i * ntok : (i + 1) * ntok].float().transpose(0, 1)
         s = qi @ k.transpose(1, 2) / math.sqrt(dim)
-        mask = torch.arange(totals[i], device="cuda")[None, :] > (kv_before[i] + torch.arange(ntok, device="cuda"))[:, None]
-        ref[i * ntok : (i + 1) * ntok] = (F.softmax(s.masked_fill(mask, float("-inf")), -1) @ v).transpose(0, 1)
+        mask = (
+            torch.arange(totals[i], device="cuda")[None, :]
+            > (kv_before[i] + torch.arange(ntok, device="cuda"))[:, None]
+        )
+        ref[i * ntok : (i + 1) * ntok] = (
+            F.softmax(s.masked_fill(mask, float("-inf")), -1) @ v
+        ).transpose(0, 1)
     return q, kc, vc, table, torch.tensor(kv_before, dtype=torch.int32, device="cuda"), ref
 
 
@@ -281,7 +300,9 @@ def test_decode_modes_mtp_and_head_ratios(splitk, new_kv_included, mtp, hq, hkv)
     kv_before = [1, 63, 64, 65, 700, 3000]
     q, kc, vc, table, kv, ref = _decode_case(len(kv_before), ntok, kv_before, hq, hkv, 128, 64)
     given = kv + ntok if new_kv_included else kv
-    out = hpc.attention_decode_bf16(q, kc, vc, table, given, mtp=mtp, new_kv_included=new_kv_included, splitk=splitk)
+    out = hpc.attention_decode_bf16(
+        q, kc, vc, table, given, mtp=mtp, new_kv_included=new_kv_included, splitk=splitk
+    )
     assert out.shape == q.shape and out.dtype == torch.bfloat16
     assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
 
@@ -289,7 +310,9 @@ def test_decode_modes_mtp_and_head_ratios(splitk, new_kv_included, mtp, hq, hkv)
 @pytest.mark.parametrize("block_size", [16, 32, 48, 64, 128])
 @pytest.mark.parametrize("layout", ["NHD", "HND"])
 def test_decode_block_sizes_and_layouts(block_size, layout):
-    q, kc, vc, table, kv, ref = _decode_case(5, 2, [10, 200, 513, 31, 1999], 16, 2, 128, block_size, layout)
+    q, kc, vc, table, kv, ref = _decode_case(
+        5, 2, [10, 200, 513, 31, 1999], 16, 2, 128, block_size, layout
+    )
     out = hpc.attention_decode_bf16(q, kc, vc, table, kv, mtp=1, new_kv_included=False)
     assert torch.allclose(out.float(), ref, atol=0.02, rtol=0.02)
 

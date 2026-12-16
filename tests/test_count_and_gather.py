@@ -35,7 +35,9 @@ def reference(x, topk_ids, num_expert, rank_ep):
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
-@pytest.mark.parametrize("num_seq,num_topk,num_expert_total", [(1, 1, 8), (7, 3, 16), (128, 8, 128), (1000, 8, 64)])
+@pytest.mark.parametrize(
+    "num_seq,num_topk,num_expert_total", [(1, 1, 8), (7, 3, 16), (128, 8, 128), (1000, 8, 64)]
+)
 @pytest.mark.parametrize("size_ep", [1, 4])
 @pytest.mark.parametrize("rank_ep", [0, 1])
 def test_count_and_gather(dtype, num_seq, num_topk, num_expert_total, size_ep, rank_ep):
@@ -45,13 +47,19 @@ def test_count_and_gather(dtype, num_seq, num_topk, num_expert_total, size_ep, r
     num_expert = num_expert_total // size_ep
     hidden = 256
     x = torch.randn((num_seq, hidden), device="cuda").to(dtype)
-    topk_ids = torch.randint(0, num_expert_total, (num_seq, num_topk), dtype=torch.int32, device="cuda")
-    out = hpc.count_and_gather(x, topk_ids, num_expert, rank_ep, 2 * 128, max(1, num_seq * num_topk // num_expert_total))
+    topk_ids = torch.randint(
+        0, num_expert_total, (num_seq, num_topk), dtype=torch.int32, device="cuda"
+    )
+    out = hpc.count_and_gather(
+        x, topk_ids, num_expert, rank_ep, 2 * 128, max(1, num_seq * num_topk // num_expert_total)
+    )
     gate_up_input, gate_up_output, topk_pos, seqlens, cu_seqlens = out[:5]
 
     rows, pos, ref_seqlens, ref_cu = reference(x, topk_ids, num_expert, rank_ep)
     assert gate_up_input.shape == (num_seq * num_topk, hidden) and gate_up_input.dtype == dtype
-    assert gate_up_output.shape == (num_seq * num_topk, 256) and gate_up_output.dtype == torch.bfloat16
+    assert (
+        gate_up_output.shape == (num_seq * num_topk, 256) and gate_up_output.dtype == torch.bfloat16
+    )
     assert torch.equal(seqlens.cpu(), ref_seqlens)
     assert torch.equal(cu_seqlens.cpu(), ref_cu)
     assert torch.equal(topk_pos.cpu(), pos)
@@ -64,7 +72,9 @@ def test_count_and_gather(dtype, num_seq, num_topk, num_expert_total, size_ep, r
 
 def test_count_and_gather_all_remote_and_empty_experts():
     x = torch.randn((16, 128), device="cuda").to(torch.float8_e4m3fn)
-    topk_ids = torch.full((16, 4), 100, dtype=torch.int32, device="cuda")  # none on rank 0 of 8 experts
+    topk_ids = torch.full(
+        (16, 4), 100, dtype=torch.int32, device="cuda"
+    )  # none on rank 0 of 8 experts
     out = hpc.count_and_gather(x, topk_ids, 8, 0, 256, 8)
     assert int(out[3].sum()) == 0 and int(out[4][-1]) == 0
     assert torch.all(out[2] == -1)

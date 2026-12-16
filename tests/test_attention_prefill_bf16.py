@@ -197,7 +197,9 @@ def _run(seq_list, hq, hkv, dq, dv, seed=1):
     k = (torch.randn((total, hkv, dq), device="cuda") / math.sqrt(dq)).to(torch.bfloat16)
     v = torch.randn((total, hkv, dv), device="cuda").to(torch.bfloat16)
     seqlens = torch.tensor(seq_list, dtype=torch.int32, device="cuda")
-    cu = torch.cumsum(torch.cat([torch.zeros(1, dtype=torch.int32, device="cuda"), seqlens]), 0).to(torch.int32)
+    cu = torch.cumsum(torch.cat([torch.zeros(1, dtype=torch.int32, device="cuda"), seqlens]), 0).to(
+        torch.int32
+    )
     out = hpc.attention_prefill_bf16(q, k, v, seqlens, cu, max(seq_list) if seq_list else 0)
     return out, _fp32_reference(q, k, v, seq_list)
 
@@ -262,4 +264,6 @@ def test_attention_prefill_rejects_bad_arguments():
     with pytest.raises(RuntimeError):
         hpc.attention_prefill_bf16(q, k, v, seqlens, cu[:1], 8)
     with pytest.raises(RuntimeError):
-        hpc.attention_prefill_bf16(q[:, :, :100].contiguous(), k[:, :, :100].contiguous(), v, seqlens, cu, 8)
+        hpc.attention_prefill_bf16(
+            q[:, :, :100].contiguous(), k[:, :, :100].contiguous(), v, seqlens, cu, 8
+        )

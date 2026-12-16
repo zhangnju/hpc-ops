@@ -368,7 +368,9 @@ def test_rope_norm_store_kv_fp8(
 
 
 def _fp8_rope_run(is_prefill, mtp, num_q, num_kv, policy, quant, norm_policy=0, num_req=5, **extra):
-    qkv, ns, qi, kc, vc, ki, qw, kw, cs, real = prepare_inputs(num_req, is_prefill, mtp, num_q, num_kv, 128)
+    qkv, ns, qi, kc, vc, ki, qw, kw, cs, real = prepare_inputs(
+        num_req, is_prefill, mtp, num_q, num_kv, 128
+    )
     kc_ref, vc_ref = kc.clone(), vc.clone()
     ks = torch.tensor([0.05], dtype=torch.float32, device="cuda")
     vs = torch.tensor([0.2], dtype=torch.float32, device="cuda")
@@ -376,13 +378,37 @@ def _fp8_rope_run(is_prefill, mtp, num_q, num_kv, policy, quant, norm_policy=0, 
     maxlen = int((qi[1:] - qi[:-1]).max()) if is_prefill else mtp + 1
     qinv = torch.tensor([0.5], dtype=torch.float32, device="cuda")
     out = hpc.rope_norm_store_kv_fp8(
-        k8, v8, qkv, cs, ns, qi, ki, is_prefill, ks, vs, quant, max_seqlens=maxlen,
+        k8,
+        v8,
+        qkv,
+        cs,
+        ns,
+        qi,
+        ki,
+        is_prefill,
+        ks,
+        vs,
+        quant,
+        max_seqlens=maxlen,
         q_scale_inv=qinv if quant == 2 else None,
-        q_norm_weight=qw if norm_policy else None, k_norm_weight=kw if norm_policy else None,
-        qk_norm_policy=norm_policy, **extra,
+        q_norm_weight=qw if norm_policy else None,
+        k_norm_weight=kw if norm_policy else None,
+        qk_norm_policy=norm_policy,
+        **extra,
     )
     if real is not None:
-        ref_inputs = (kc_ref, vc_ref, qkv[:real], cs, ns[:num_req], qi[: num_req + 1], ki[:num_req], qw, kw, norm_policy)
+        ref_inputs = (
+            kc_ref,
+            vc_ref,
+            qkv[:real],
+            cs,
+            ns[:num_req],
+            qi[: num_req + 1],
+            ki[:num_req],
+            qw,
+            kw,
+            norm_policy,
+        )
     else:
         ref_inputs = (kc_ref, vc_ref, qkv, cs, ns, qi, ki, qw, kw, norm_policy)
     ref_q = rope_norm_ref(*ref_inputs)
@@ -393,9 +419,11 @@ def _fp8_rope_run(is_prefill, mtp, num_q, num_kv, policy, quant, norm_policy=0, 
 @pytest.mark.parametrize("is_prefill,mtp", [(True, None), (False, 0), (False, 2)])
 @pytest.mark.parametrize("norm_policy", [0, 1, 2])
 @pytest.mark.parametrize("num_q,num_kv", [(8, 1), (64, 8)])
-def test_fp8_rope_cache_contents_match_the_bf16_reference(quant, is_prefill, mtp, norm_policy, num_q, num_kv):
-    (q8, q_scale, flag), ref_q, (k8, v8, kc_ref, vc_ref, ks, vs, ns, ki, qi, real), qkv = _fp8_rope_run(
-        is_prefill, mtp, num_q, num_kv, None, quant, norm_policy
+def test_fp8_rope_cache_contents_match_the_bf16_reference(
+    quant, is_prefill, mtp, norm_policy, num_q, num_kv
+):
+    (q8, q_scale, flag), ref_q, (k8, v8, kc_ref, vc_ref, ks, vs, ns, ki, qi, real), qkv = (
+        _fp8_rope_run(is_prefill, mtp, num_q, num_kv, None, quant, norm_policy)
     )
     # K and V in the cache, dequantised, match what the bf16 op stores (6% fp8 resolution)
     block = kc_ref.shape[1]
@@ -409,8 +437,12 @@ def test_fp8_rope_cache_contents_match_the_bf16_reference(quant, is_prefill, mtp
         got_v = v8[pages].float().reshape(-1, num_kv, 128)[:n] * vs
         want_v = vc_ref[pages].float().reshape(-1, num_kv, 128)[:n]
         written = slice(max(0, n - int(qi[r + 1] - qi[r])), n)  # only the new tokens were touched
-        assert torch.allclose(got_k[written], want_k[written], atol=0.12 * float(want_k[written].abs().max()) + 0.05)
-        assert torch.allclose(got_v[written], want_v[written], atol=0.1 * float(want_v[written].abs().max()) + 0.05)
+        assert torch.allclose(
+            got_k[written], want_k[written], atol=0.12 * float(want_k[written].abs().max()) + 0.05
+        )
+        assert torch.allclose(
+            got_v[written], want_v[written], atol=0.1 * float(want_v[written].abs().max()) + 0.05
+        )
     assert flag.shape == (ns.shape[0], num_kv) and torch.count_nonzero(flag) == 0
 
 
@@ -421,7 +453,9 @@ def test_fp8_rope_dynamic_scale_is_the_per_token_head_peak_over_upper_max():
     assert torch.allclose(q_scale[:real], peak / 448.0, rtol=0.03, atol=1e-6)
     # a tighter upper_max gives proportionally smaller scales
     (_, q_scale2, _), _, _, _ = _fp8_rope_run(False, 1, 8, 1, None, 1, upper_max=224.0)
-    assert float(q_scale2[:real].mean()) < float(q_scale[:real].mean()) * 0.6 + 1.0  # inputs are regenerated
+    assert (
+        float(q_scale2[:real].mean()) < float(q_scale[:real].mean()) * 0.6 + 1.0
+    )  # inputs are regenerated
 
 
 def test_fp8_rope_saturates_and_writes_separate_outputs():
@@ -433,8 +467,21 @@ def test_fp8_rope_saturates_and_writes_separate_outputs():
     k8, v8 = kc.to(torch.float8_e4m3fn), vc.to(torch.float8_e4m3fn)
     before = k8.clone().view(torch.uint8)
     q8, qs, flag = hpc.rope_norm_store_kv_fp8(
-        k8, v8, qkv, cs, ns, qi, ki, False, ks, vs, 2, max_seqlens=1,
-        q_scale_inv=torch.tensor([1.0], device="cuda"), out_k=out_k, out_v=out_v,
+        k8,
+        v8,
+        qkv,
+        cs,
+        ns,
+        qi,
+        ki,
+        False,
+        ks,
+        vs,
+        2,
+        max_seqlens=1,
+        q_scale_inv=torch.tensor([1.0], device="cuda"),
+        out_k=out_k,
+        out_v=out_v,
     )
     for tensor in (q8, out_k, out_v):  # rows past `real` are alignment padding and never written
         written = tensor[:real].float()
@@ -450,8 +497,21 @@ def test_fp8_rope_rejects_bad_arguments():
     k8, v8 = kc.to(torch.float8_e4m3fn), vc.to(torch.float8_e4m3fn)
     one = torch.tensor([0.1], dtype=torch.float32, device="cuda")
     call = lambda **kw: hpc.rope_norm_store_kv_fp8(  # noqa: E731
-        kw.get("k", k8), v8, qkv, cs, ns, qi, ki, False, one, one, kw.get("quant", 1), max_seqlens=1,
-        q_scale_inv=kw.get("qinv"), upper_max=kw.get("upper_max"))
+        kw.get("k", k8),
+        v8,
+        qkv,
+        cs,
+        ns,
+        qi,
+        ki,
+        False,
+        one,
+        one,
+        kw.get("quant", 1),
+        max_seqlens=1,
+        q_scale_inv=kw.get("qinv"),
+        upper_max=kw.get("upper_max"),
+    )
     call()
     with pytest.raises(RuntimeError):
         call(k=kc)  # bf16 cache

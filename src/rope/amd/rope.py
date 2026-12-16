@@ -135,15 +135,29 @@ def _rope_kernel(
                             q_scale = peak / upper_max
                             if IS_PREFILL:
                                 token = row - tl.load(QINDEX + request)
-                                scale_at = (request * Q_HEADS + heads).to(tl.int64) * SCALE_PAD + token
+                                scale_at = (request * Q_HEADS + heads).to(
+                                    tl.int64
+                                ) * SCALE_PAD + token
                             else:
                                 scale_at = row.to(tl.int64) * Q_HEADS + heads
                             tl.store(Q_SCALE + scale_at, q_scale)
                             multiplier = tl.where(q_scale > 0, 1.0 / q_scale, 0.0)
-                            _store_pair_fp8(q_destination, first, second, offsets, multiplier[:, None], upper_max)
+                            _store_pair_fp8(
+                                q_destination,
+                                first,
+                                second,
+                                offsets,
+                                multiplier[:, None],
+                                upper_max,
+                            )
                         else:
                             _store_pair_fp8(
-                                q_destination, first, second, offsets, tl.load(Q_SCALE_INV), upper_max
+                                q_destination,
+                                first,
+                                second,
+                                offsets,
+                                tl.load(Q_SCALE_INV),
+                                upper_max,
                             )
                     else:
                         kv_heads = heads - Q_HEADS
@@ -163,7 +177,12 @@ def _rope_kernel(
                             _store_pair(k_destination, first, second, offsets)
                         else:
                             _store_pair_fp8(
-                                k_destination, first, second, offsets, 1.0 / tl.load(K_SCALE), upper_max
+                                k_destination,
+                                first,
+                                second,
+                                offsets,
+                                1.0 / tl.load(K_SCALE),
+                                upper_max,
                             )
                         vi = tl.arange(0, 128)
                         value = tl.load(

@@ -82,7 +82,9 @@ def group_gemm_fp8(
     check_tensor(y_scale, x, torch.float32, "y_scale")
     require(x.ndim == 2 and weight.ndim == 3, "expected x [M,K] and weight [G,N,K]")
     require(seqlens.shape == (weight.shape[0],), "seqlens and weight must share the same num_group")
-    require(cu_seqlens.shape == (weight.shape[0] + 1,), "cu_seqlens must have num_group + 1 entries")
+    require(
+        cu_seqlens.shape == (weight.shape[0] + 1,), "cu_seqlens must have num_group + 1 entries"
+    )
     require(y_scale.shape == (weight.shape[0],), "y_scale must have one entry per group")
     require(x.shape[1] == weight.shape[2], "x and weight must share the same k")
     m, n = x.shape[0], weight.shape[1]

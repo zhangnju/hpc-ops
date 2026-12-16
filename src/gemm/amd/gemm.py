@@ -108,7 +108,15 @@ def _bf16xfp32_kernel(
 
 
 @triton.jit
-def _reduce_splits_kernel(PARTIAL, Y, M, N: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK: tl.constexpr, FP32_OUT: tl.constexpr):
+def _reduce_splits_kernel(
+    PARTIAL,
+    Y,
+    M,
+    N: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    BLOCK: tl.constexpr,
+    FP32_OUT: tl.constexpr,
+):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < M * N
     total = tl.zeros((BLOCK,), tl.float32)
@@ -184,12 +192,30 @@ def gemm_bf16xfp32_async(x, w_high, w_low, scale, fp32_out, out):
     with torch.cuda.device(x.device):
         xcd = _num_xcd(x.device.index or 0)
         _bf16xfp32_kernel[(_grid_tiles(triton.cdiv(m, bm) * triton.cdiv(n, bn), xcd), split_k)](
-            x, w_high, w_low, out, partial, float(scale), m, n, k, bm, bn, bk, 8, xcd, split_k, fp32_out,
-            num_warps=warps, num_stages=stages,
+            x,
+            w_high,
+            w_low,
+            out,
+            partial,
+            float(scale),
+            m,
+            n,
+            k,
+            bm,
+            bn,
+            bk,
+            8,
+            xcd,
+            split_k,
+            fp32_out,
+            num_warps=warps,
+            num_stages=stages,
         )
         if split_k > 1:
             block = 1024
-            _reduce_splits_kernel[(triton.cdiv(m * n, block),)](partial, out, m, n, split_k, block, fp32_out, num_warps=4)
+            _reduce_splits_kernel[(triton.cdiv(m * n, block),)](
+                partial, out, m, n, split_k, block, fp32_out, num_warps=4
+            )
 
 
 def gated_mla_gemm_async(x, w, x2, out):

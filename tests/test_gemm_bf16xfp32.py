@@ -10,7 +10,6 @@ import pytest
 from utils import allclose
 
 
-
 @pytest.fixture(autouse=True)
 def _exact_fp32_matmul():
     # Another test module sets torch.backends.cuda.matmul.allow_tf32 at import, which would turn the
@@ -19,6 +18,7 @@ def _exact_fp32_matmul():
     torch.backends.cuda.matmul.allow_tf32 = False
     yield
     torch.backends.cuda.matmul.allow_tf32 = previous
+
 
 @pytest.mark.skipif(torch.cuda.get_device_capability()[0] != 9, reason="skip on non sm90!")
 @pytest.mark.parametrize(

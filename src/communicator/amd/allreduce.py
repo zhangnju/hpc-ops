@@ -35,7 +35,14 @@ def _add_rmsnorm(total, residual, weight, eps, out, out_residual):
     block = triton.next_power_of_2(hidden)
     with torch.cuda.device(total.device):
         _add_rmsnorm_kernel[(rows,)](
-            total, residual, weight, out, out_residual, float(eps), hidden, block,
+            total,
+            residual,
+            weight,
+            out,
+            out_residual,
+            float(eps),
+            hidden,
+            block,
             num_warps=4 if block <= 4096 else 8,
         )
 
@@ -52,8 +59,18 @@ def _full_buffer(slice_view, world_size, rank):
 
 
 def fuse_allreduce_rmsnorm_high_throughput(
-    input, mc_input, in_residual, weight, signal, rank, world_size, num_max_blocks, rms_norm_eps,
-    output, mc_output, out_residual,
+    input,
+    mc_input,
+    in_residual,
+    weight,
+    signal,
+    rank,
+    world_size,
+    num_max_blocks,
+    rms_norm_eps,
+    output,
+    mc_output,
+    out_residual,
 ):
     """Reduce-scatter of the symmetric input buffer, residual add + RMSNorm on this rank's rows,
     then all-gather of the normalised rows into every rank's output buffer.
@@ -62,11 +79,22 @@ def fuse_allreduce_rmsnorm_high_throughput(
     buffers; out_residual receives only this rank's rows. The multicast views, the signal table and
     num_max_blocks belong to the CUDA kernel and are unused: the collectives run on RCCL.
     """
-    for name, tensor in (("input", input), ("in_residual", in_residual), ("output", output), ("out_residual", out_residual)):
+    for name, tensor in (
+        ("input", input),
+        ("in_residual", in_residual),
+        ("output", output),
+        ("out_residual", out_residual),
+    ):
         check_bf16(tensor, input, name)
     check_bf16(weight, input, "weight")
-    require(input.ndim == 2 and input.shape == in_residual.shape == output.shape == out_residual.shape, "input, residual and outputs must share the [rows, hidden] shape")
-    require(weight.numel() == input.shape[1] and input.is_contiguous(), "weight must be [hidden]; the input slice must be contiguous")
+    require(
+        input.ndim == 2 and input.shape == in_residual.shape == output.shape == out_residual.shape,
+        "input, residual and outputs must share the [rows, hidden] shape",
+    )
+    require(
+        weight.numel() == input.shape[1] and input.is_contiguous(),
+        "weight must be [hidden]; the input slice must be contiguous",
+    )
     group = world_group(rank, world_size)
     full_in = _full_buffer(input, world_size, rank)
     full_out = _full_buffer(output, world_size, rank)
@@ -78,20 +106,41 @@ def fuse_allreduce_rmsnorm_high_throughput(
 
 
 def fuse_allreduce_rmsnorm_low_latency(
-    input_x, multicast_x, data_buffer_ptrs, multinode_x, buffer_flags, world_size, rank,
-    rmsnorm_fusion, launch_with_pdl, use_two_shot, output_x, residual_out, residual_in,
-    weight_gamma, rms_norm_eps,
+    input_x,
+    multicast_x,
+    data_buffer_ptrs,
+    multinode_x,
+    buffer_flags,
+    world_size,
+    rank,
+    rmsnorm_fusion,
+    launch_with_pdl,
+    use_two_shot,
+    output_x,
+    residual_out,
+    residual_in,
+    weight_gamma,
+    rms_norm_eps,
 ):
     """allreduce(input_x) + residual_in, then RMSNorm; every rank gets the full result.
 
     The Lamport workspace, its flags and the multicast view are the CUDA kernel's machinery and are
     left untouched; the reduction runs on RCCL.
     """
-    for name, tensor in (("input_x", input_x), ("residual_in", residual_in), ("output_x", output_x), ("residual_out", residual_out)):
+    for name, tensor in (
+        ("input_x", input_x),
+        ("residual_in", residual_in),
+        ("output_x", output_x),
+        ("residual_out", residual_out),
+    ):
         check_bf16(tensor, input_x, name)
     check_bf16(weight_gamma, input_x, "weight_gamma")
     require(rmsnorm_fusion, "only the RMSNorm-fused variant is supported")
-    require(input_x.ndim == 2 and input_x.shape == residual_in.shape == output_x.shape == residual_out.shape, "tensors must share the [rows, hidden] shape")
+    require(
+        input_x.ndim == 2
+        and input_x.shape == residual_in.shape == output_x.shape == residual_out.shape,
+        "tensors must share the [rows, hidden] shape",
+    )
     require(weight_gamma.numel() == input_x.shape[1], "weight_gamma must be [hidden]")
     group = world_group(rank, world_size)
     total = input_x.contiguous().clone()  # the CUDA op leaves input_x alone, so reduce a copy

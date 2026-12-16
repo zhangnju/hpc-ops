@@ -56,7 +56,9 @@ def _attn_prefill_kernel(
     full_end = (tl.minimum(hi, tile * BM) // BN) * BN
     for n0 in range(0, full_end, BN):
         offs_n = n0 + tl.arange(0, BN)
-        k_rows = tl.load(K + (start + offs_n)[:, None] * (HKV * DQ) + kv_head * DQ + offs_dq[None, :])
+        k_rows = tl.load(
+            K + (start + offs_n)[:, None] * (HKV * DQ) + kv_head * DQ + offs_dq[None, :]
+        )
         s = tl.dot(q, tl.trans(k_rows))
         # exp2(s*c - m*c) with the raw max m: one multiply-add per score instead of a scaling pass.
         m_new = tl.maximum(m_i, tl.max(s, 1) * scale_log2)
@@ -200,13 +202,25 @@ def _attn_kvcache_prefill_kernel(
         offs_n = n0 + tl.arange(0, BN)
         pages = tl.load(block_row + offs_n // BS).to(tl.int64)
         slot = (offs_n % BS).to(tl.int64)
-        k_rows = tl.load(KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :])
+        k_rows = tl.load(
+            KC
+            + pages[:, None] * stride_kb
+            + slot[:, None] * stride_ks
+            + kv_head * stride_kh
+            + offs_dq[None, :]
+        )
         s = tl.dot(q, tl.trans(k_rows))
         m_new = tl.maximum(m_i, tl.max(s, 1) * scale_log2)
         p = tl.math.exp2(s * scale_log2 - m_new[:, None])
         alpha = tl.math.exp2(m_i - m_new)
         l_i = l_i * alpha + tl.sum(p, 1)
-        v = tl.load(VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :])
+        v = tl.load(
+            VC
+            + pages[:, None] * stride_vb
+            + slot[:, None] * stride_vs
+            + kv_head * stride_vh
+            + offs_dv[None, :]
+        )
         acc = tl.dot(p.to(tl.bfloat16), v, acc * alpha[:, None])
         m_i = m_new
     for n0 in range(full_end, hi, BN):
@@ -215,7 +229,11 @@ def _attn_kvcache_prefill_kernel(
         pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
         slot = (offs_n % BS).to(tl.int64)
         k_rows = tl.load(
-            KC + pages[:, None] * stride_kb + slot[:, None] * stride_ks + kv_head * stride_kh + offs_dq[None, :],
+            KC
+            + pages[:, None] * stride_kb
+            + slot[:, None] * stride_ks
+            + kv_head * stride_kh
+            + offs_dq[None, :],
             mask=in_range[:, None],
             other=0.0,
         )
@@ -229,7 +247,11 @@ def _attn_kvcache_prefill_kernel(
         alpha = tl.math.exp2(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(
-            VC + pages[:, None] * stride_vb + slot[:, None] * stride_vs + kv_head * stride_vh + offs_dv[None, :],
+            VC
+            + pages[:, None] * stride_vb
+            + slot[:, None] * stride_vs
+            + kv_head * stride_vh
+            + offs_dv[None, :],
             mask=in_range[:, None],
             other=0.0,
         )
