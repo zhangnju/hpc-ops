@@ -72,7 +72,7 @@ def topk_filtered(logits, ke, output, topk, num_valid_rows, counters=None, works
     if ke.numel():
         if workspace is None and recommended > 4:
             workspace = torch.empty(recommended, device=logits.device, dtype=torch.uint8)
-        topk_filtered_async(logits, ke, output, topk, num_valid_rows, workspace)
+        topk_filtered_async(logits, ke, output, topk, num_valid_rows, workspace, counters)
     return output
 
 
