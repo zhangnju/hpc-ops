@@ -27,7 +27,8 @@ def naive_fuse_ihc_pre(x, w, hc_scale, hc_base, hc_mult, norm_eps, hc_eps, magni
     return y, H_post
 
 
-@pytest.mark.parametrize("num_batch", [1, 7, 128, 16384])
+# 512/1000/1536/2048 fall inside the batch ranges served by the tiled kernels (_TILED_RANGE).
+@pytest.mark.parametrize("num_batch", [1, 7, 128, 512, 1000, 1536, 2048, 16384])
 @pytest.mark.parametrize("hc_mult", [4])
 @pytest.mark.parametrize("hidden_dim", [6144, 4096])
 @pytest.mark.parametrize("norm_eps", [1e-5])
@@ -86,7 +87,8 @@ def naive_fuse_ihc_head(x, w, hc_scale, hc_base, norm_eps, hc_eps):
     return y
 
 
-@pytest.mark.parametrize("num_batch", [1, 7, 128, 16384])
+# 512/1000/1536/2048 fall inside the batch ranges served by the tiled kernels (_TILED_RANGE).
+@pytest.mark.parametrize("num_batch", [1, 7, 128, 512, 1000, 1536, 2048, 16384])
 @pytest.mark.parametrize("hc_mult", [4])
 @pytest.mark.parametrize("hidden_dim", [6144, 4096])
 @pytest.mark.parametrize("norm_eps", [1e-5])
@@ -133,7 +135,7 @@ def naive_fuse_ihc_post_pre(
     return y, z, H_post_out
 
 
-@pytest.mark.parametrize("num_batch", [1, 7, 128, 512, 16384])
+@pytest.mark.parametrize("num_batch", [1, 7, 128, 512, 1000, 1536, 2048, 16384])
 @pytest.mark.parametrize("hc_mult", [4])
 @pytest.mark.parametrize("hidden_dim", [6144, 4096])
 @pytest.mark.parametrize("fuse_norm", [False, True])

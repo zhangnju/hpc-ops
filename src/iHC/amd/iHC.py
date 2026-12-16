@@ -1,7 +1,6 @@
 # Copyright (C) 2026 Tencent.
 # Copyright 2026, The FlagOS Contributors.
 
-import os
 
 import torch
 import triton
@@ -15,7 +14,9 @@ except ImportError:  # stock Triton without FlagTree TLE
     tle = None
     require_tle = None
 
-USE_TLE = os.getenv("HPC_TRITON_USE_TLE", "0") == "1" and tle is not None
+# The TLE channel extraction is kept for experiments but is off: on MI355 it makes ihc_pre up to
+# 2.9x slower (T=16384, D=6144: 397 -> 1165 us) and leaves ihc_post unchanged. Tests may monkeypatch it.
+USE_TLE = False
 
 
 # Split a [4, BLOCK] tile into its four rows without a transpose in memory; the
@@ -247,6 +248,44 @@ def _write_pre_output(
 
 
 @triton.jit
+def _write_pre_output_chunked(
+    X,
+    RMS_WEIGHT,
+    Y,
+    row,
+    active,
+    gate,
+    rms_eps,
+    HIDDEN: tl.constexpr,
+    CHUNK: tl.constexpr,
+    NORM: tl.constexpr,
+    CAST_BF16: tl.constexpr,
+):
+    # HIDDEN is a multiple of CHUNK: no masked tails, no padded lanes.
+    channels = tl.arange(0, 4)
+    base = X + (row.to(tl.int64) * 4 + channels[:, None]) * HIDDEN
+    cols = tl.arange(0, CHUNK)
+    if NORM:
+        acc = tl.zeros((CHUNK,), tl.float32)
+        for start in tl.static_range(0, HIDDEN, CHUNK):
+            values = tl.load(base + (start + cols)[None, :], active, other=0).to(tl.float32)
+            y = tl.sum(gate[:, None] * values, 0)
+            if CAST_BF16:
+                y = y.to(tl.bfloat16).to(tl.float32)
+            acc += y * y
+        inv = tl.rsqrt(tl.sum(acc, 0) / HIDDEN + rms_eps)
+    for start in tl.static_range(0, HIDDEN, CHUNK):
+        values = tl.load(base + (start + cols)[None, :], active, other=0).to(tl.float32)
+        y = tl.sum(gate[:, None] * values, 0)
+        if NORM:
+            if CAST_BF16:
+                y = y.to(tl.bfloat16).to(tl.float32)
+            weight = tl.load(RMS_WEIGHT + start + cols).to(tl.float32)
+            y = y * inv * weight
+        tl.store(Y + row.to(tl.int64) * HIDDEN + start + cols, y, active)
+
+
+@triton.jit
 def _pre_finish_kernel(
     X,
     PARTIAL,
@@ -313,6 +352,7 @@ def _pre_row_group_kernel(
     HAS_TAIL: tl.constexpr,
     NORM: tl.constexpr,
     CAST_BF16: tl.constexpr,
+    CHUNK: tl.constexpr,
 ):
     row_base = tl.program_id(0) * ROWS
     lanes = tl.arange(0, ROWS)
@@ -347,19 +387,149 @@ def _pre_row_group_kernel(
         row = row_base + lane
         row_gates = tl.sum(tl.where((lanes == lane)[:, None], gates, 0.0), 0)
         gate = tl.gather(row_gates, channels, 0) + hc_eps
-        _write_pre_output(
-            X,
-            RMS_WEIGHT,
-            Y,
-            row,
-            row < batch if HAS_TAIL else True,
-            cols,
-            gate,
-            rms_eps,
-            HIDDEN,
-            NORM,
-            CAST_BF16,
+        if CHUNK > 0:
+            _write_pre_output_chunked(
+                X,
+                RMS_WEIGHT,
+                Y,
+                row,
+                row < batch if HAS_TAIL else True,
+                gate,
+                rms_eps,
+                HIDDEN,
+                CHUNK,
+                NORM,
+                CAST_BF16,
+            )
+        else:
+            _write_pre_output(
+                X,
+                RMS_WEIGHT,
+                Y,
+                row,
+                row < batch if HAS_TAIL else True,
+                cols,
+                gate,
+                rms_eps,
+                HIDDEN,
+                NORM,
+                CAST_BF16,
+            )
+
+
+@triton.jit
+def _load_post_tile(
+    X, XA, POST_IN, RESIDUAL_OUT, row, channels, cols, HIDDEN: tl.constexpr, FUSE_POST: tl.constexpr
+):
+    x = tl.load(X + row.to(tl.int64) * 4 * HIDDEN + channels[:, None] * HIDDEN + cols[None, :]).to(
+        tl.float32
+    )
+    if FUSE_POST:
+        xa = tl.load(XA + row.to(tl.int64) * HIDDEN + cols).to(tl.float32)
+        gates = tl.load(POST_IN + row * 4 + channels)
+        x = (gates[:, None] * xa[None, :] + x).to(tl.bfloat16)
+        tl.store(
+            RESIDUAL_OUT + (row.to(tl.int64) * 4 + channels[:, None]) * HIDDEN + cols[None, :], x
         )
+        x = x.to(tl.float32)
+    return x
+
+
+@triton.jit
+def _project_tile(w, x, channels, cols, HIDDEN: tl.constexpr, PROJECTION: tl.constexpr):
+    weights = tl.load(w + PROJECTION * 4 * HIDDEN + channels[:, None] * HIDDEN + cols[None, :])
+    return tl.sum(tl.sum(x * weights, 1), 0)
+
+
+@triton.jit
+def _pre_head_tiled_kernel(
+    X,
+    W,
+    SCALE,
+    BASE,
+    Y,
+    POST,
+    RMS_WEIGHT,
+    XA,
+    POST_IN,
+    RESIDUAL_OUT,
+    HIDDEN: tl.constexpr,
+    BLOCK1: tl.constexpr,
+    BLOCK2: tl.constexpr,
+    HEAD: tl.constexpr,
+    NORM: tl.constexpr,
+    CAST_BF16: tl.constexpr,
+    FUSE_POST: tl.constexpr,
+    norm_eps,
+    hc_eps,
+    magnitude,
+    rms_eps,
+):
+    # HIDDEN == BLOCK1 + BLOCK2 (BLOCK2 may be 0): two power-of-two tiles cover a
+    # non-power-of-two row without padded lanes or masks.
+    row = tl.program_id(0)
+    channels = tl.arange(0, 4)
+    cols1 = tl.arange(0, BLOCK1)
+    x1 = _load_post_tile(X, XA, POST_IN, RESIDUAL_OUT, row, channels, cols1, HIDDEN, FUSE_POST)
+    sq = tl.sum(tl.sum(x1 * x1, 1), 0)
+    if BLOCK2 > 0:
+        cols2 = BLOCK1 + tl.arange(0, BLOCK2)
+        x2 = _load_post_tile(X, XA, POST_IN, RESIDUAL_OUT, row, channels, cols2, HIDDEN, FUSE_POST)
+        sq += tl.sum(tl.sum(x2 * x2, 1), 0)
+    inv_rms = tl.rsqrt(sq / (4 * HIDDEN) + norm_eps)
+    scale = tl.load(SCALE)
+    for p in tl.static_range(0, 4):
+        d = _project_tile(W, x1, channels, cols1, HIDDEN, p)
+        if BLOCK2 > 0:
+            d += _project_tile(W, x2, channels, cols2, HIDDEN, p)
+        g = tl.sigmoid(d * inv_rms * scale + tl.load(BASE + p)) + hc_eps
+        if p == 0:
+            g0 = g
+        elif p == 1:
+            g1 = g
+        elif p == 2:
+            g2 = g
+        else:
+            g3 = g
+    if not HEAD:
+        for p in tl.static_range(4, 8):
+            d = _project_tile(W, x1, channels, cols1, HIDDEN, p)
+            if BLOCK2 > 0:
+                d += _project_tile(W, x2, channels, cols2, HIDDEN, p)
+            gate = magnitude * tl.sigmoid(d * inv_rms * tl.load(SCALE + 1) + tl.load(BASE + p))
+            tl.store(POST + row * 4 + p - 4, gate + hc_eps)
+    a0, a1, a2, a3 = _split_channels(x1, BLOCK1)
+    y1 = g0 * a0 + g1 * a1 + g2 * a2 + g3 * a3
+    if BLOCK2 > 0:
+        b0, b1, b2, b3 = _split_channels(x2, BLOCK2)
+        y2 = g0 * b0 + g1 * b1 + g2 * b2 + g3 * b3
+    if NORM:
+        if CAST_BF16:
+            y1 = y1.to(tl.bfloat16).to(tl.float32)
+        ss = tl.sum(y1 * y1, 0)
+        if BLOCK2 > 0:
+            if CAST_BF16:
+                y2 = y2.to(tl.bfloat16).to(tl.float32)
+            ss += tl.sum(y2 * y2, 0)
+        r = tl.rsqrt(ss / HIDDEN + rms_eps)
+        y1 = y1 * r * tl.load(RMS_WEIGHT + cols1).to(tl.float32)
+        if BLOCK2 > 0:
+            y2 = y2 * r * tl.load(RMS_WEIGHT + cols2).to(tl.float32)
+    tl.store(Y + row.to(tl.int64) * HIDDEN + cols1, y1)
+    if BLOCK2 > 0:
+        tl.store(Y + row.to(tl.int64) * HIDDEN + cols2, y2)
+
+
+# Batch ranges [lo, hi) where one program per token with two power-of-two tiles beats the split-K
+# and row-group paths, keyed by (head, fuse_post, hidden). Measured on MI355 (graph timings).
+_TILED_RANGE = {
+    (True, False, 6144): (384, 2048),
+    (True, False, 4096): (768, 2560),
+    (False, False, 6144): (384, 2048),
+    (False, False, 4096): (256, 2560),
+    (False, True, 6144): (512, 1 << 30),
+    (False, True, 4096): (192, 1 << 30),
+}
 
 
 def _split_k_config(batch, hidden, head, fuse_post):
@@ -401,11 +571,41 @@ def fuse_ihc_pre_head_async(
     xa, post_in, residual_out = post_inputs if post_inputs is not None else (None, None, None)
     if batch:
         with torch.cuda.device(x.device):
+            lo, hi = _TILED_RANGE.get((bool(head), post_inputs is not None, hidden), (1 << 30, 0))
+            tiled = not USE_TLE and lo <= batch < hi
+            if tiled:
+                _pre_head_tiled_kernel[(batch,)](
+                    x,
+                    w,
+                    hc_scale,
+                    hc_base,
+                    y,
+                    post,
+                    rms_weight,
+                    xa,
+                    post_in,
+                    residual_out,
+                    hidden,
+                    4096,
+                    hidden - 4096,
+                    head,
+                    rms_weight is not None,
+                    cast_bfloat_for_norm,
+                    post_inputs is not None,
+                    norm_eps,
+                    hc_eps,
+                    magnitude,
+                    rms_eps,
+                    num_warps=4,
+                    enable_fp_fusion=False,
+                )
+                return
             if (
                 not USE_TLE
                 and post_inputs is None
                 and batch >= 2048
-                and (not head or hidden == 4096)
+                and (not head or hidden in (4096, 6144))
+                and not tiled
             ):
                 # MI355 (wave64): from ~4K tokens, 8 tokens per program with 4 waves halves
                 # the per-token weight traffic (T=16384: -14..18%); below that it ties.
@@ -432,6 +632,8 @@ def fuse_ihc_pre_head_async(
                     batch % rows != 0,
                     rms_weight is not None,
                     cast_bfloat_for_norm,
+                    # 6144 is not a power of two: 3 chunks of 2048 instead of one 8192 tile.
+                    2048 if head and hidden == 6144 else 0,
                     num_warps=4 if (head or big) else 8,
                     enable_fp_fusion=False,
                 )
