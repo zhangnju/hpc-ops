@@ -9,7 +9,7 @@ from hpc._amd.group_gemm.reformat import get_reformat_tile_size
 
 from .fuse_moe import fuse_moe_blockwise_async, fuse_moe_pertensor_async
 from .mxfp8 import fuse_moe_mxfp8_async
-from .gather import gather_rows_async, route_tokens
+from .gather import gather_rows_async, route_tokens_rows
 from .reduce import reduce_async
 
 
@@ -73,14 +73,13 @@ def count_and_gather(x, topk_ids, num_expert, rank_ep, intermediate_size, num_se
     num_topk = topk_ids.shape[1]
     total = num_seq * num_topk
     device = x.device
-    order, seqlens, cu_seqlens, topk_pos = route_tokens(topk_ids, num_expert, rank_ep)
+    tile = get_reformat_tile_size(num_seq_per_group_avg)
+    order, seqlens, cu_seqlens, topk_pos, _, tiles, cu_tiles = route_tokens_rows(
+        topk_ids, num_expert, rank_ep, tile
+    )
     gate_up_input = torch.empty((total, hidden), device=device, dtype=x.dtype)
     gather_rows_async(gate_up_input, x, order, cu_seqlens, num_expert, num_topk)
     gate_up_output = torch.empty((total, intermediate_size), device=device, dtype=torch.bfloat16)
-    tile = get_reformat_tile_size(num_seq_per_group_avg)
-    tiles = (seqlens + tile - 1) // tile
-    cu_tiles = torch.zeros(num_expert + 1, device=device, dtype=torch.int32)
-    torch.cumsum(tiles, 0, out=cu_tiles[1:])
     tmas = torch.empty((num_expert * 2, 128), device=device, dtype=torch.int8)
     return (
         gate_up_input,
@@ -88,7 +87,7 @@ def count_and_gather(x, topk_ids, num_expert, rank_ep, intermediate_size, num_se
         topk_pos,
         seqlens,
         cu_seqlens,
-        tiles.to(torch.int32),
+        tiles,
         cu_tiles,
         tmas,
         torch.empty_like(tmas),
