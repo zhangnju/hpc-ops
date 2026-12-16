@@ -1,11 +1,14 @@
 # Copyright (C) 2026 Tencent.
 # Copyright 2026, The FlagOS Contributors.
 
+import contextlib
 import math
 
 import torch
 import triton
 import triton.language as tl
+
+from .prefill import _tile_coords, async_copy
 
 _LOG2E = 1.4426950408889634
 # Softmax weights are in [0, 1] after the running-max shift; this fixed factor spreads them over
@@ -66,7 +69,7 @@ def _fp8_step(
         k_rows = tl.load(k_ptrs, mask=in_range[:, None], other=0.0)
     else:
         k_rows = tl.load(k_ptrs)
-    s = tl.dot(q, tl.trans(k_rows)) * row_scale[:, None]
+    raw = tl.dot(q, tl.trans(k_rows))
     if K_PER_TOKEN:
         # One fp32 per (token, head), stored [block, slot // 32, head, slot % 32].
         ks_ptrs = (
@@ -80,16 +83,28 @@ def _fp8_step(
             k_scale = tl.load(ks_ptrs, mask=in_range, other=0.0)
         else:
             k_scale = tl.load(ks_ptrs)
-        s = s * k_scale[None, :]
-    if MASKED:
-        visible = (offs_n[None, :] <= q_pos[:, None]) & in_range[None, :]
-        s = tl.where(visible, s, float("-inf"))
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-    else:
-        m_new = tl.maximum(m_i, tl.max(s, 1))
+    # The softmax weights carry the factor P_SCALE (= 2**8) from here on, folded into the exponent
+    # instead of a multiply per score; l_i and acc both carry it, so it cancels in the final divide.
+    if (not K_PER_TOKEN) and (not MASKED):
+        # Bulk blocks with one tensor-wide key scale (every score finite, row_scale > 0): take the row
+        # max before scaling and fold the row scale and the max shift into one FMA ahead of exp2.
+        # (With per-token key scales the extra live vector makes this slower, so they keep the plain form.)
+        m_new = tl.maximum(m_i, tl.max(raw, 1) * row_scale)
         m_safe = m_new
-    p = tl.math.exp2(s - m_safe[:, None])
+        p = tl.math.exp2(raw * row_scale[:, None] - (m_safe[:, None] - 8.0))
+    else:
+        s = raw * row_scale[:, None]
+        if K_PER_TOKEN:
+            s = s * k_scale[None, :]
+        if MASKED:
+            visible = (offs_n[None, :] <= q_pos[:, None]) & in_range[None, :]
+            s = tl.where(visible, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        else:
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            m_safe = m_new
+        p = tl.math.exp2(s - (m_safe[:, None] - 8.0))
     alpha = tl.math.exp2(m_i - m_safe)
     l_i = l_i * alpha + tl.sum(p, 1)
     v_ptrs = (
@@ -103,7 +118,7 @@ def _fp8_step(
         v = tl.load(v_ptrs, mask=in_range[:, None], other=0.0)
     else:
         v = tl.load(v_ptrs)
-    acc = tl.dot((p * P_SCALE).to(tl.float8e4nv), v, acc * alpha[:, None])
+    acc = tl.dot(p.to(tl.float8e4nv), v, acc * alpha[:, None])
     return m_new, l_i, acc
 
 
@@ -148,9 +163,9 @@ def _attn_kvcache_prefill_fp8_kernel(
     BN: tl.constexpr,
     K_PER_TOKEN: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    NBH: tl.constexpr,
 ):
-    tile = TILES_M - 1 - tl.program_id(0)
-    bh = tl.program_id(1)
+    tile, bh = _tile_coords(TILES_M, NBH)
     batch = bh // HQ
     head = bh % HQ
     kv_head = head // (HQ // HKV)
@@ -276,7 +291,7 @@ def _attn_kvcache_prefill_fp8_kernel(
         v_scale = tl.load(VSCALE + kv_head)
     else:
         v_scale = tl.load(VSCALE)
-    out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None] * (v_scale / P_SCALE)
+    out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None] * v_scale  # P_SCALE cancels (see _fp8_step)
     tl.store(
         O + (q_start + offs_m)[:, None] * (HQ * DV) + head * DV + offs_dv[None, :],
         out.to(tl.bfloat16),
@@ -308,6 +323,8 @@ def attention_kvcache_prefill_fp8_async(
         return
     bm, bn, warps, stages = pick_config(max_seqlens_q)
     bn = max(bn, 64)
+    options = {}
+    use_async = False
     if block_mask is not None:
         # One program per 128-row mask block, so each KV step reads a single mask value. Swept on
         # MI355: a 64-wide KV step with 4 waves is ~1.8x faster than the dense kernel's 128 / 8.
@@ -319,10 +336,27 @@ def attention_kvcache_prefill_fp8_async(
         # 2K x 8K), so use a tile that fits: 64 wide, 8 waves, no software pipelining (swept; the
         # same behaviour shows on stock Triton 3.6, so it is not specific to FlagTree).
         bn, warps, stages = 64, 8, 1
+        if max_seqlens_q > 128 and block_mask is None:
+            # MI355: a 128x64 tile with four waves, two stages and two waves per EU is 1.2-1.7x faster
+            # than the 256x64 / 8 wave / 1 stage tile above (q = 512..16K, relative error unchanged at
+            # 0.02 against a dequantised bf16 reference). It spills only 6 registers; the per-tensor
+            # rule's 128x128 tile spills ~680 here (the key-scale vector is live too) and is 40-60%
+            # slower. waves_per_eu must be 2 (1: -30..45%, 3: -55..60%); stages=3 and bm=256 are slower.
+            bm, bn, warps, stages = 128, 64, 4, 2
+            options = {"waves_per_eu": 2}
+    if max_seqlens_q > 128 and block_mask is None and not k_per_token:
+        # MI355, FP8 per-tensor K: a 128x128 tile with four waves, two stages, no async copies and
+        # two waves per EU beats the 256x128 / 8 wave / 3 stage tile above by 1.23x (geomean over
+        # q = 512..32K, -6% only at q=2K with kv=8K, +10..+50% elsewhere; relative error unchanged at
+        # 0.02 against a dequantised bf16 reference). waves_per_eu=2 is what makes it work: 0 or 1
+        # is 13-40% slower than the old tile. 8 waves, 3 stages and 128x256 are all slower.
+        bm, bn, warps, stages = 128, 128, 4, 2
+        options = {"waves_per_eu": 2}
+        use_async = True
     tiles = triton.cdiv(max_seqlens_q, bm)
     ks = kscale.stride() if k_per_token else (0, 0, 0, 0)
-    with torch.cuda.device(q.device):
-        _attn_kvcache_prefill_fp8_kernel[(tiles, num_batch * hq)](
+    with torch.cuda.device(q.device), async_copy() if use_async else contextlib.nullcontext():
+        _attn_kvcache_prefill_fp8_kernel[(tiles * num_batch * hq,)](
             q,
             kcache,
             vcache,
@@ -360,6 +394,8 @@ def attention_kvcache_prefill_fp8_async(
             bn,
             k_per_token,
             block_mask is not None,
+            num_batch * hq,
             num_warps=warps,
             num_stages=stages,
+            **options,
         )

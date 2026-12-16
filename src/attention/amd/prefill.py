@@ -1,13 +1,37 @@
 # Copyright (C) 2026 Tencent.
 # Copyright 2026, The FlagOS Contributors.
 
+import contextlib
 import math
 
 import torch
 import triton
 import triton.language as tl
+from triton import knobs
 
 LOG2E = tl.constexpr(1.4426950408889634)
+
+
+@triton.jit
+def _tile_coords(TILES_M: tl.constexpr, NBH: tl.constexpr):
+    """(query tile, batch*head) of this program for a 1-D grid of TILES_M * NBH programs.
+
+    Programs are dispatched in launch order, so tile-major order is a global longest-processing-time
+    schedule: the heaviest (last) causal query tiles of every (batch, head) go first and the light
+    ones fill the gaps at the end. A head-major order (one grid axis per head) instead drains whole
+    heads one after another and leaves most CUs idle in the tail: +10..+40% at 2K..32K tokens.
+    The GPU deals consecutive programs to its 8 XCDs round-robin, so when NBH is a multiple of 8 the
+    heads are laid out so that XCD x only sees heads x*NBH/8 ... (x+1)*NBH/8-1, which share few KV
+    heads and so keep K/V in that XCD's L2 (+3%).
+    """
+    lin = tl.program_id(0)
+    tile = TILES_M - 1 - lin // NBH
+    r = lin % NBH
+    if NBH % 8 == 0:
+        bh = (r % 8) * (NBH // 8) + r // 8
+    else:
+        bh = r
+    return tile, bh
 
 
 @triton.jit
@@ -27,10 +51,10 @@ def _attn_prefill_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     K_ROWMAJOR: tl.constexpr,
+    NBH: tl.constexpr,
 ):
     # Heavier (later) query tiles start first so the causal triangle does not leave a long tail.
-    tile = TILES_M - 1 - tl.program_id(0)
-    bh = tl.program_id(1)
+    tile, bh = _tile_coords(TILES_M, NBH)
     batch = bh // HQ
     head = bh % HQ
     kv_head = head // (HQ // HKV)
@@ -56,10 +80,9 @@ def _attn_prefill_kernel(
     full_end = (tl.minimum(hi, tile * BM) // BN) * BN
     for n0 in range(0, full_end, BN):
         offs_n = n0 + tl.arange(0, BN)
-        k_rows = tl.load(
-            K + (start + offs_n)[:, None] * (HKV * DQ) + kv_head * DQ + offs_dq[None, :]
-        )
-        s = tl.dot(q, tl.trans(k_rows))
+        # K as [DQ, BN]: the pipeliner stages it in the padded LDS layout the MFMA operand read wants.
+        k_t = tl.load(K + (start + offs_n)[None, :] * (HKV * DQ) + kv_head * DQ + offs_dq[:, None])
+        s = tl.dot(q, k_t)
         # exp2(s*c - m*c) with the raw max m: one multiply-add per score instead of a scaling pass.
         m_new = tl.maximum(m_i, tl.max(s, 1) * scale_log2)
         p = tl.math.exp2(s * scale_log2 - m_new[:, None])
@@ -70,12 +93,12 @@ def _attn_prefill_kernel(
         m_i = m_new
     for n0 in range(full_end, hi, BN):
         offs_n = n0 + tl.arange(0, BN)
-        k_rows = tl.load(
-            K + (start + offs_n)[:, None] * (HKV * DQ) + kv_head * DQ + offs_dq[None, :],
-            mask=(offs_n < seqlen)[:, None],
+        k_t = tl.load(
+            K + (start + offs_n)[None, :] * (HKV * DQ) + kv_head * DQ + offs_dq[:, None],
+            mask=(offs_n < seqlen)[None, :],
             other=0.0,
         )
-        s = tl.dot(q, tl.trans(k_rows)) * scale_log2
+        s = tl.dot(q, k_t) * scale_log2
         visible = (offs_m[:, None] >= offs_n[None, :]) & (offs_n < seqlen)[None, :]
         s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -96,6 +119,39 @@ def _attn_prefill_kernel(
         out.to(tl.bfloat16),
         mask=(offs_m < seqlen)[:, None],
     )
+
+
+@contextlib.contextmanager
+def async_copy():
+    """Compile and launch with FlagTree's async global->LDS copies on, for this launch only.
+
+    The knob is process-wide and read at compile time (it is part of the kernel cache key), so it
+    is set around the launch and restored, leaving every other operator's kernels as they were.
+    """
+    previous = knobs.amd.use_async_copy
+    knobs.amd.use_async_copy = True
+    try:
+        yield
+    finally:
+        knobs.amd.use_async_copy = previous
+
+
+def pick_dense_config(max_seqlen):
+    """(BM, BN, num_warps, num_stages, async_copy, options) tuned on MI355 (gfx950, wave64).
+
+    Beyond 128 tokens the 128x64 tile with four waves, async copies, the "attention" scheduling
+    hint and two waves per EU wins at every length measured: 512 tokens 210 -> 301 TFLOPS, 2K
+    392 -> 459, 8K 572 -> 718, 16K 738 -> 880, 32K 884 -> 947. Without async copies the hint and
+    occupancy alone give about +8% at 8K; the bigger 256x128 tile with three stages (the previous
+    choice) does not fit in LDS with them. 128x128 with async copies is slower and was once
+    inexact, 256x64 with async copies is inexact (error 0.03 against 0.002), so neither is used.
+    Below that the tile shrinks with the sequence, as a 128-row tile is mostly padding.
+    """
+    if max_seqlen <= 64:
+        return 64, 64, 4, 1, False, {}
+    if max_seqlen <= 128:
+        return 128, 32, 4, 1, False, {}
+    return 128, 64, 4, 2, True, {"schedule_hint": "attention", "waves_per_eu": 2}
 
 
 def pick_config(max_seqlen):
@@ -120,10 +176,10 @@ def attention_prefill_async(q, k, v, seqlens_q, cu_seqlens_q, max_seqlens_q, out
     num_batch = seqlens_q.numel()
     if not total or not num_batch or not max_seqlens_q:
         return
-    bm, bn, warps, stages = pick_config(max_seqlens_q)
+    bm, bn, warps, stages, use_async, options = pick_dense_config(max_seqlens_q)
     tiles = triton.cdiv(max_seqlens_q, bm)
-    with torch.cuda.device(q.device):
-        _attn_prefill_kernel[(tiles, num_batch * hq)](
+    with torch.cuda.device(q.device), async_copy() if use_async else contextlib.nullcontext():
+        _attn_prefill_kernel[(tiles * num_batch * hq,)](
             q,
             k,
             v,
@@ -139,8 +195,10 @@ def attention_prefill_async(q, k, v, seqlens_q, cu_seqlens_q, max_seqlens_q, out
             bm,
             bn,
             True,
+            num_batch * hq,
             num_warps=warps,
             num_stages=stages,
+            **options,
         )
 
 
@@ -169,10 +227,10 @@ def _attn_kvcache_prefill_kernel(
     TILES_M: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
+    NBH: tl.constexpr,
 ):
     """Prefill of the last q_len tokens of each request against its paged KV cache."""
-    tile = TILES_M - 1 - tl.program_id(0)
-    bh = tl.program_id(1)
+    tile, bh = _tile_coords(TILES_M, NBH)
     batch = bh // HQ
     head = bh % HQ
     kv_head = head // (HQ // HKV)
@@ -202,14 +260,14 @@ def _attn_kvcache_prefill_kernel(
         offs_n = n0 + tl.arange(0, BN)
         pages = tl.load(block_row + offs_n // BS).to(tl.int64)
         slot = (offs_n % BS).to(tl.int64)
-        k_rows = tl.load(
+        k_t = tl.load(
             KC
-            + pages[:, None] * stride_kb
-            + slot[:, None] * stride_ks
+            + pages[None, :] * stride_kb
+            + slot[None, :] * stride_ks
             + kv_head * stride_kh
-            + offs_dq[None, :]
+            + offs_dq[:, None]
         )
-        s = tl.dot(q, tl.trans(k_rows))
+        s = tl.dot(q, k_t)
         m_new = tl.maximum(m_i, tl.max(s, 1) * scale_log2)
         p = tl.math.exp2(s * scale_log2 - m_new[:, None])
         alpha = tl.math.exp2(m_i - m_new)
@@ -228,16 +286,16 @@ def _attn_kvcache_prefill_kernel(
         in_range = offs_n < kv_len
         pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
         slot = (offs_n % BS).to(tl.int64)
-        k_rows = tl.load(
+        k_t = tl.load(
             KC
-            + pages[:, None] * stride_kb
-            + slot[:, None] * stride_ks
+            + pages[None, :] * stride_kb
+            + slot[None, :] * stride_ks
             + kv_head * stride_kh
-            + offs_dq[None, :],
-            mask=in_range[:, None],
+            + offs_dq[:, None],
+            mask=in_range[None, :],
             other=0.0,
         )
-        s = tl.dot(q, tl.trans(k_rows)) * scale_log2
+        s = tl.dot(q, k_t) * scale_log2
         visible = (offs_n[None, :] <= q_pos[:, None]) & in_range[None, :]
         s = tl.where(visible, s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
@@ -273,10 +331,10 @@ def attention_kvcache_prefill_async(
     num_batch = kv_lens.numel()
     if not total or not num_batch or not max_seqlens_q:
         return
-    bm, bn, warps, stages = pick_config(max_seqlens_q)
+    bm, bn, warps, stages, use_async, options = pick_dense_config(max_seqlens_q)
     tiles = triton.cdiv(max_seqlens_q, bm)
-    with torch.cuda.device(q.device):
-        _attn_kvcache_prefill_kernel[(tiles, num_batch * hq)](
+    with torch.cuda.device(q.device), async_copy() if use_async else contextlib.nullcontext():
+        _attn_kvcache_prefill_kernel[(tiles * num_batch * hq,)](
             q,
             kcache,
             vcache,
@@ -300,6 +358,8 @@ def attention_kvcache_prefill_async(
             tiles,
             bm,
             bn,
+            num_batch * hq,
             num_warps=warps,
             num_stages=stages,
+            **options,
         )
