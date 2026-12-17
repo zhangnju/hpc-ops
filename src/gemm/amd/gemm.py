@@ -143,7 +143,51 @@ def _gated_gemm_kernel(
     GROUP_M: tl.constexpr,
     NUM_XCD: tl.constexpr,
 ):
-    """y = x2 * sigmoid(x @ w.T), the gate applied to the fp32 accumulator."""
+    """y = x2 * sigmoid(x @ w.T), the gate applied to the fp32 accumulator.
+
+    No operand load is masked: rows past M and columns past N read the nearest valid row/column
+    (rows and columns of a GEMM do not interact; the store mask drops them), and K is a multiple
+    of BK so the K loop needs no masked tail iteration either. Removing the K mask shortens the
+    loop body and, at the tile shapes used here, is worth a few percent over the masked version
+    below. Callers must only use this kernel when BK divides K; see _gated_gemm_tail_kernel
+    otherwise.
+    """
+    tiles_m = tl.cdiv(M, BM)
+    tiles_n: tl.constexpr = (N + BN - 1) // BN
+    tile_m, tile_n, valid = _tile_order(tl.program_id(0), tiles_m, tiles_n, GROUP_M, NUM_XCD)
+    if not valid:
+        return
+    rows = tile_m * BM + tl.arange(0, BM)
+    cols = tile_n * BN + tl.arange(0, BN)
+    ks = tl.arange(0, BK)
+    row_mask, col_mask = rows < M, cols < N
+    x_ptrs = X + tl.minimum(rows, M - 1)[:, None].to(tl.int64) * K + ks[None, :]
+    w_ptrs = W + tl.minimum(cols, N - 1)[None, :].to(tl.int64) * K + ks[:, None]
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k0 in range(0, K, BK):
+        acc = tl.dot(tl.load(x_ptrs + k0), tl.load(w_ptrs + k0), acc)
+    offsets = rows[:, None].to(tl.int64) * N + cols[None, :]
+    mask = row_mask[:, None] & col_mask[None, :]
+    gate = tl.load(X2 + offsets, mask, other=0.0).to(tl.float32)
+    tl.store(Y + offsets, (gate * tl.sigmoid(acc)).to(tl.bfloat16), mask)
+
+
+@triton.jit
+def _gated_gemm_tail_kernel(
+    X,
+    W,
+    X2,
+    Y,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+    GROUP_M: tl.constexpr,
+    NUM_XCD: tl.constexpr,
+):
+    """The same GEMM for a K that is not a multiple of BK (masked loads, general shapes)."""
     tiles_m = tl.cdiv(M, BM)
     tiles_n: tl.constexpr = (N + BN - 1) // BN
     tile_m, tile_n, valid = _tile_order(tl.program_id(0), tiles_m, tiles_n, GROUP_M, NUM_XCD)
@@ -218,20 +262,40 @@ def gemm_bf16xfp32_async(x, w_high, w_low, scale, fp32_out, out):
             )
 
 
+def _gated_gemm_config(m):
+    """(BM, BN, BK, warps, stages, GROUP_M) swept on MI355 (N=16384, K=6144).
+
+    Small m is bound by reading the weights; the 64x64 tile with BK=256 (longer loads per step)
+    beats BK=128 by about an eighth (m=16: 52 -> 45us) without giving up occupancy. m in (128, 256]
+    has few enough tiles that the wider 128x128 BK=128 tile with 8 warps and a 3-stage pipeline
+    keeps more weight bytes in flight and wins by about a quarter (m=256: 105 -> 78us) over the
+    4-warp tile, which still wins once there are enough 128x128 tiles to fill the GPU (m >= ~320:
+    the same 8-warp, BK=128 tile is 4-5% slower there, m=384: 124 -> 128us). Large m is
+    compute-bound and the 256x256 tile with 8 waves wins outright, with GROUP_M=8 (the group_gemm
+    default there is 16) giving tiles that share a 256-row band slightly better L2 reuse at this N
+    (m=4096: 819 -> 794us, m=16384: 3388 -> 3195us).
+    """
+    if m <= 128:
+        return 64, 64, 256, 4, 2, 16
+    if m <= 256:
+        return 128, 128, 128, 8, 3, 16
+    if m <= 512:
+        return 128, 128, 64, 4, 2, 16
+    return 256, 256, 64, 8, 3, 8
+
+
 def gated_mla_gemm_async(x, w, x2, out):
     m, k = x.shape
     n = w.shape[0]
     if not m or not n:
         return
-    # Swept on MI355 (N=16384, K=6144): small m is bound by the weights, large m by compute.
-    if m <= 128:
-        bm, bn, bk, warps, stages = 64, 64, 128, 4, 2
-    elif m <= 512:
-        bm, bn, bk, warps, stages = 128, 128, 64, 4, 2
-    else:
-        bm, bn, bk, warps, stages = 256, 256, 64, 8, 3
+    bm, bn, bk, warps, stages, group_m = _gated_gemm_config(m)
     xcd = _num_xcd(x.device.index or 0)
+    # The fast kernel skips K masking (needed for the async-copy and no-mask paths it was tuned
+    # with); it is only correct when BK divides K exactly. Any other K falls back to the masked
+    # kernel with the same tile shape, which stays correct for every K.
+    kernel = _gated_gemm_kernel if k % bk == 0 else _gated_gemm_tail_kernel
     with torch.cuda.device(x.device):
-        _gated_gemm_kernel[(_grid_tiles(triton.cdiv(m, bm) * triton.cdiv(n, bn), xcd),)](
-            x, w, x2, out, m, n, k, bm, bn, bk, 16, xcd, num_warps=warps, num_stages=stages
+        kernel[(_grid_tiles(triton.cdiv(m, bm) * triton.cdiv(n, bn), xcd),)](
+            x, w, x2, out, m, n, k, bm, bn, bk, group_m, xcd, num_warps=warps, num_stages=stages
         )
