@@ -2769,10 +2769,10 @@ PRS = [  # (id, PR, title, fork branch, head, commits, in measured compiler, wha
     (
         "PR01",
         "1985",
-        "[BACKEND] AMD membar: fix the async-copy WAR hazard in the async-wait barrier filter",
+        "**已合并**(2026-12-17,main 上的合并提交 `2f003bd86`)[BACKEND] AMD membar: fix the async-copy WAR hazard in the async-wait barrier filter",
         "pr1-amd-membar-async-copy-war",
-        "a5ac2b7b6",
-        "1(压成一个提交,树与原 3 个提交 `ef53e6b7e`、`eee58b2fe`、`fdcb1cf3a` 的末端逐字节相同;测量编译器里是对应的 3 个 cherry-pick `5a8c2ca1b`、`5b6a34d40`、`3b28c4244`)",
+        "fdcb1cf3a",
+        "3(`ef53e6b7e`、`eee58b2fe`、`fdcb1cf3a`;测量编译器里对应 cherry-pick 为 `5a8c2ca1b`、`5b6a34d40`、`3b28c4244`,patch-id 相同)",
         "是",
         "正确性/稳定性:修复 `num_stages≥4` + async copy 的写后读竞争(`128,64,4,4`、`128,32,4,4` 原版 42%–100% 运行出错,PR01 后 0/320)。**hpc-ops 生产配置(`128,64,4,2`)不依赖它**,性能 ±0.4% 内。",
         "原版上生产 kernel 仍正确且逐位可重复、全部 3133 个测试通过;只有把 prefill 改成 4 stage 会静默出错。注:`256,64,8,4` 在 PR01 后仍有约 4–8% 运行出错(PR01 不修这个,见 PR08)",
@@ -2780,10 +2780,10 @@ PRS = [  # (id, PR, title, fork branch, head, commits, in measured compiler, wha
     (
         "PR03",
         "1984",
-        "[BACKEND] AMD: padded LDS layouts for CDNA4 async copy (fp8, small tiles) and shared padded layout for multi-dot loads",
+        "**已合并**(2026-12-17,main 上的合并提交 `92ffd056d`)[BACKEND] AMD: padded LDS layouts for CDNA4 async copy (fp8, small tiles) and shared padded layout for multi-dot loads",
         "pr3-amd-padded-layout-cdna4-async-copy",
-        "658af63b9",
-        "1(压成一个提交,树与原 7 个提交的末端 `3c198fd44` 逐字节相同:4 个上游移植 #9074 #9442 #9544 #11890 + 共享 padded 布局 + 来源注释 + S=2048 代价修复)",
+        "3c198fd44",
+        "7(4 个上游移植 #9074 #9442 #9544 #11890 + 共享 padded 布局 + 来源注释 + S=2048 代价修复 `3c198fd44`)",
         "是",
         "**唯一对性能必需的一项**:fp8 per-tensor prefill、per-tensor / blockwise 分组 GEMM、`fuse_moe` 大 T、`gated_mla_gemm` m=16384 的数字依赖它(`ds_bpermute` 32→0,LDS 约 +1.5%)。`Utility.cpp` 与 `LowerLoops.cpp` 两处必须一起,缺后者(只有 `Utility.cpp`)时 blockwise 分组 GEMM 失去异步拷贝流水,只达到两处改动都有时的 19% [慢 81%](早先研究 G8 N4096 K7168 m2048:2740 µs 对 496 µs)。",
         '见下表"不含 PR03"。正确性与确定性不受影响(原版全部测试通过)。含 S=2048 代价修复后 bf16 prefill 的编译产物与原版逐位相同(原 PR03 在 S=2048 慢 2.1%)',
@@ -2840,7 +2840,7 @@ def static_repro(H_agree):
         "",
         "测量编译器 = 上游 `e9c0b247fe61a2e0b2b73692ee84d2c7c35dc72a`(2026-12-16 的 main)按顺序 cherry-pick PR01、PR03、PR08、PR09,本地分支 `repro-pr1-3-8-9`,头 `1beacc879`(12 个提交,无冲突),"
         "版本 `0.8.0+amd.git1beacc87`,`libtriton.so` md5 `c26f885e4a506aca6de1c4257d16ab71`,快照目录 `final_cmp/repro_pr1_3_8_9/compiler/triton`(测量时通过 `PYTHONPATH=…/compiler` 使用)。"
-        "**不包含** PR02、PR04、PR05、PR06(PR05 已提交 #2051,但没参与本次测量)。",
+        "**不包含** PR02、PR04、PR05、PR06(PR05 已提交 #2051,但没参与本次测量)。**#1984、#1985 已合并进 FlagTree main**(合并提交 `92ffd056d`、`2f003bd86`),所以以后可以直接用包含这两个合并提交的 main,再 cherry-pick #2049、#2057;下面的步骤仍然有效(`pull/N/head` 仍可取)。含这两个合并提交的最新 main 与测量编译器是否逐位相同没有验证。",
         "",
     ]
     out += table(
@@ -2915,8 +2915,8 @@ def static_repro(H_agree):
         "git clone https://github.com/flagos-ai/FlagTree.git && cd FlagTree",
         "git checkout -b repro-pr1-3-8-9 e9c0b247fe61a2e0b2b73692ee84d2c7c35dc72a",
         "git fetch origin pull/1985/head:pr01 pull/1984/head:pr03 pull/2049/head:pr08",
-        "git cherry-pick $(git rev-list --reverse e9c0b247f..pr01)     # 1 个提交",
-        "git cherry-pick $(git rev-list --reverse e9c0b247f..pr03)     # 1 个提交",
+        "git cherry-pick $(git rev-list --reverse e9c0b247f..pr01)     # 3 个提交",
+        "git cherry-pick $(git rev-list --reverse e9c0b247f..pr03)     # 7 个提交",
         "git cherry-pick $(git rev-list --reverse e9c0b247f..pr08)     # 1 个提交",
         "git fetch origin pull/2057/head:pr09 && git cherry-pick $(git rev-list --reverse e9c0b247f..pr09)   # PR09 (#2057):也可 git fetch origin pull/2057/head;离线补丁见本仓库 benchmark/amd/data/patches/",
         "# 2) 构建并确认导入的是这份 triton(ROCm 自带的 triton 会抢先被导入,必要时先卸载)",
@@ -2959,7 +2959,7 @@ EXEC_SUMMARY = [
     "### 这段时间做了什么",
     "",
     "- **hpc-ops(分支 `amd_impl`,`34544d5`):** 在 AMD 后端上对 attention(prefill、decode)、FP8 分组 GEMM 与稠密 blockwise GEMM、`fuse_moe`、topk、RoPE + KV 写入、iHC、激活与归一化做了性能优化,共 8 个性能提交加 1 个格式化提交(提交清单和每个提交拉动的算子见 §15.1);同时校验了正确性(完整测试 3133 通过 / 91 跳过)。",
-    "- **FlagTree 编译器:** 在 hpc-ops 的优化与测试中发现并定位了编译器问题,向 `flagos-ai/FlagTree` 提交了 5 个 PR:#1985(membar 写后读修复)、#1984(CDNA4 异步拷贝 padded LDS 布局,其中包含对 bf16 prefill S=2048 变慢的修复)、#2049(8 warp BlockPingpong 的 `async_wait` 修复)、#2051(BlockPingpong 正确性修复的上游移植)、[#2057](https://github.com/flagos-ai/FlagTree/pull/2057)(range analysis trip count 修复,PR09)。对 hpc-ops 的性能真正必需的只有 PR03,其余是正确性或稳定性修复(§15.2)。",
+    "- **FlagTree 编译器:** 在 hpc-ops 的优化与测试中发现并定位了编译器问题,向 `flagos-ai/FlagTree` 提交了 5 个 PR:#1985(membar 写后读修复)、#1984(CDNA4 异步拷贝 padded LDS 布局,其中包含对 bf16 prefill S=2048 变慢的修复)、#2049(8 warp BlockPingpong 的 `async_wait` 修复)、#2051(BlockPingpong 正确性修复的上游移植)、[#2057](https://github.com/flagos-ai/FlagTree/pull/2057)(range analysis trip count 修复,PR09)。其中 #1984、#1985 已于 2026-12-17 合并进 FlagTree main(合并提交 `92ffd056d`、`2f003bd86`)。对 hpc-ops 的性能真正必需的只有 PR03,其余是正确性或稳定性修复(§15.2)。",
     "- **对比与复现:** 在同一台机器、同一会话里与 AITER、FlyDSL 对比,并用上游 `e9c0b247f` 加上述 PR 的编译器完整重跑了 attention、GEMM/MoE、其他算子三组 benchmark;§15 给出了 hpc-ops 提交、FlagTree PR 与逐步命令。",
     "",
     "### 相对 AITER / FlyDSL 的优势",
