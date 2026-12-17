@@ -8,11 +8,6 @@ import triton
 import triton.language as tl
 
 
-@functools.lru_cache(maxsize=None)
-def _num_cus(device_index):
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
 _CUS_PER_XCD = {"gfx950": 32, "gfx942": 38}
 
 
@@ -211,17 +206,34 @@ def _gated_gemm_tail_kernel(
     tl.store(Y + offsets, (gate * tl.sigmoid(acc)).to(tl.bfloat16), mask)
 
 
-def _bf16xfp32_config(m, n, k, device_index):
+# (m upper bound, BM, BN, BK, warps, split_k) per row bucket, swept on MI355 (K = 4096) with n = 192
+# (narrow) and n = 2048 (wide). Small m streams two bf16 weights: many small programs and a deep split
+# of K keep every CU reading; from m = 1024 the GEMM is compute bound and the large tile wins (a
+# 256 x 128 tile holds both accumulators in 128 registers per lane and halves the operand reloads).
+_BF16XFP32_NARROW = (
+    (16, 16, 32, 256, 4, 16),
+    (64, 16, 64, 256, 4, 16),
+    (256, 128, 32, 128, 4, 16),
+    (1024, 128, 64, 128, 8, 8),
+    (4096, 128, 64, 128, 8, 4),
+    (None, 128, 64, 64, 8, 1),
+)
+_BF16XFP32_WIDE = (
+    (16, 16, 64, 128, 4, 16),
+    (64, 64, 32, 128, 4, 8),
+    (256, 128, 64, 128, 8, 4),
+    (1024, 128, 64, 128, 8, 1),
+    (None, 256, 128, 64, 8, 1),
+)
+
+
+def _bf16xfp32_config(m, n, k):
     """(BM, BN, BK, warps, stages, split_k) for the router-style GEMM: few tiles and a long K."""
-    bm = 16 if m <= 16 else 32 if m <= 32 else 64 if m <= 128 else 128
-    bn = 64 if n <= 512 or m <= 64 else 128
-    tiles = triton.cdiv(m, bm) * triton.cdiv(n, bn)
-    cus = _num_cus(device_index)
-    split_k = 1
-    # Too few tiles to fill the GPU: split K so there are ~2 programs per CU (K must stay >= 256/split).
-    while tiles * split_k < 2 * cus and split_k < 16 and k // (split_k * 2) >= 256:
-        split_k *= 2
-    return bm, bn, 128, 4 if bm * bn <= 4096 else 8, 2, split_k
+    table = _BF16XFP32_NARROW if n <= 512 else _BF16XFP32_WIDE
+    for bound, bm, bn, bk, warps, split_k in table:
+        if bound is None or m <= bound:
+            break
+    return bm, bn, bk, warps, 2, max(1, min(split_k, triton.cdiv(k, bk)))
 
 
 def gemm_bf16xfp32_async(x, w_high, w_low, scale, fp32_out, out):
@@ -229,7 +241,7 @@ def gemm_bf16xfp32_async(x, w_high, w_low, scale, fp32_out, out):
     n = w_high.shape[0]
     if not m or not n:
         return
-    bm, bn, bk, warps, stages, split_k = _bf16xfp32_config(m, n, k, x.device.index or 0)
+    bm, bn, bk, warps, stages, split_k = _bf16xfp32_config(m, n, k)
     partial = (
         torch.empty((split_k, m, n), device=x.device, dtype=torch.float32) if split_k > 1 else None
     )
