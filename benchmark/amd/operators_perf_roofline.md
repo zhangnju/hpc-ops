@@ -1,13 +1,13 @@
 # hpc-ops 在 AMD MI355(gfx950)上的算子:接口、性能(对 AITER / FlyDSL)与 roofline
 
-hpc-ops `34544d5`(分支 `amd_impl`)· 整合编译器 FlagTree(上游 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + PR09(本地提交 `1beacc879`,尚未提交到 GitHub,暂无链接))· AITER `300869ea2` · FlyDSL `fb3664a82` · MI355X。阅读顺序:摘要 → §0 口径(含相对性能的定义)→ §1 性能摘要 → §1A 我们领先的 case 清单 → §2 算子与代码链接 → §3–§13 分类详情 → §14 汇总(更快/更慢/离 roofline)→ **§15 如何复现(hpc-ops 提交与 FlagTree PR)** → §16 诚实说明 → §17 数据来源。
+hpc-ops `34544d5`(分支 `amd_impl`)· 整合编译器 FlagTree(上游 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + [PR09 #2057](https://github.com/flagos-ai/FlagTree/pull/2057))· AITER `300869ea2` · FlyDSL `fb3664a82` · MI355X。阅读顺序:摘要 → §0 口径(含相对性能的定义)→ §1 性能摘要 → §1A 我们领先的 case 清单 → §2 算子与代码链接 → §3–§13 分类详情 → §14 汇总(更快/更慢/离 roofline)→ **§15 如何复现(hpc-ops 提交与 FlagTree PR)** → §16 诚实说明 → §17 数据来源。
 
 ## 摘要:相对 AITER / FlyDSL 的优势
 
 ### 这段时间做了什么
 
 - **hpc-ops(分支 `amd_impl`,`34544d5`):** 在 AMD 后端上对 attention(prefill、decode)、FP8 分组 GEMM 与稠密 blockwise GEMM、`fuse_moe`、topk、RoPE + KV 写入、iHC、激活与归一化做了性能优化,共 8 个性能提交加 1 个格式化提交(提交清单和每个提交拉动的算子见 §15.1);同时校验了正确性(完整测试 3133 通过 / 91 跳过)。
-- **FlagTree 编译器:** 在 hpc-ops 的优化与测试中发现并定位了编译器问题,向 `flagos-ai/FlagTree` 提交了 4 个 PR:#1985(membar 写后读修复)、#1984(CDNA4 异步拷贝 padded LDS 布局,其中包含对 bf16 prefill S=2048 变慢的修复)、#2049(8 warp BlockPingpong 的 `async_wait` 修复)、#2051(BlockPingpong 正确性修复的上游移植);另有一个 range analysis trip count 修复(PR09)尚未提交。对 hpc-ops 的性能真正必需的只有 PR03,其余是正确性或稳定性修复(§15.2)。
+- **FlagTree 编译器:** 在 hpc-ops 的优化与测试中发现并定位了编译器问题,向 `flagos-ai/FlagTree` 提交了 5 个 PR:#1985(membar 写后读修复)、#1984(CDNA4 异步拷贝 padded LDS 布局,其中包含对 bf16 prefill S=2048 变慢的修复)、#2049(8 warp BlockPingpong 的 `async_wait` 修复)、#2051(BlockPingpong 正确性修复的上游移植)、[#2057](https://github.com/flagos-ai/FlagTree/pull/2057)(range analysis trip count 修复,PR09)。对 hpc-ops 的性能真正必需的只有 PR03,其余是正确性或稳定性修复(§15.2)。
 - **对比与复现:** 在同一台机器、同一会话里与 AITER、FlyDSL 对比,并用上游 `e9c0b247f` 加上述 PR 的编译器完整重跑了 attention、GEMM/MoE、其他算子三组 benchmark;§15 给出了 hpc-ops 提交、FlagTree PR 与逐步命令。
 
 ### 相对 AITER / FlyDSL 的优势
@@ -37,7 +37,7 @@ hpc-ops `34544d5`(分支 `amd_impl`)· 整合编译器 FlagTree(上游 `e9c0b247
 
 - 硬件:AMD Instinct MI355X(gfx950,256 CU,8 XCD)。
 - hpc-ops:`34544d5`(分支 `amd_impl`,`origin/amd_impl` 头),工作树干净(仅有未跟踪的 `.claude/`),`build/lib.*/hpc` 与源码一致(见 §15.1)。
-- 编译器:FlagTree `0.8.0+amd.git1beacc87`(Triton 3.6.0)= 上游 `flagos-ai/FlagTree` `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + PR09(本地提交 `1beacc879`,尚未提交到 GitHub,暂无链接)(分支 `repro-pr1-3-8-9`,头 `1beacc879`;PR09 仅本地,见 §15.2)。torch `2.10.0+rocm7.2.4.lw.git3d3aa833`。
+- 编译器:FlagTree `0.8.0+amd.git1beacc87`(Triton 3.6.0)= 上游 `flagos-ai/FlagTree` `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + [PR09 #2057](https://github.com/flagos-ai/FlagTree/pull/2057)(分支 `repro-pr1-3-8-9`,头 `1beacc879`)。torch `2.10.0+rocm7.2.4.lw.git3d3aa833`。
 - 参考库:AITER `<aiter-src>` @ `300869ea2`(`PYTHONPATH`);FlyDSL 源码 `<flydsl-src>` @ `fb3664a82` + PyPI `flydsl==0.5.5`。对照到哪个函数见各节开头。
 
 ### 计时方法
@@ -1896,19 +1896,19 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 
 这 8 个性能提交加 1 个格式化提交都在 2026-12-16 的同一天;此前 2026-12-10 还有 6 个小性能提交:[`f49bf54`](https://github.com/zhangnju/hpc-ops/commit/f49bf54)(topk gather 配置按 launch 宽度选择)、[`9ae10eb`](https://github.com/zhangnju/hpc-ops/commit/9ae10eb)(从设备检测 XCD 数)、[`c20a311`](https://github.com/zhangnju/hpc-ops/commit/c20a311)(小 MoE batch 单 kernel 路由)、[`9f55cad`](https://github.com/zhangnju/hpc-ops/commit/9f55cad)(分组 GEMM 权重分窗避开 >2 GB 慢路径)、[`7fa57d4`](https://github.com/zhangnju/hpc-ops/commit/7fa57d4)(分组 GEMM 激活/输出按 2 GB 分窗、XCD 均衡)、[`9712588`](https://github.com/zhangnju/hpc-ops/commit/9712588)(prefill 内因果 KV 循环拆分)。算子的功能提交(`feat(amd): add ...`)在更早的历史里,按算子见 `git log amd_impl -- src/<op>/amd`。各算子的"提速来自哪个提交"见上表最后一列;一个算子的最终数字是这些提交的累计结果。
 
-### 15.2 FlagTree 编译器(上游 `flagos-ai/FlagTree` 的 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + PR09(本地提交 `1beacc879`,尚未提交到 GitHub,暂无链接))
+### 15.2 FlagTree 编译器(上游 `flagos-ai/FlagTree` 的 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + [PR09 #2057](https://github.com/flagos-ai/FlagTree/pull/2057))
 
 测量编译器 = 上游 `e9c0b247fe61a2e0b2b73692ee84d2c7c35dc72a`(2026-12-16 的 main)按顺序 cherry-pick PR01、PR03、PR08、PR09,本地分支 `repro-pr1-3-8-9`,头 `1beacc879`(12 个提交,无冲突),版本 `0.8.0+amd.git1beacc87`,`libtriton.so` md5 `c26f885e4a506aca6de1c4257d16ab71`,快照目录 `final_cmp/repro_pr1_3_8_9/compiler/triton`(测量时通过 `PYTHONPATH=…/compiler` 使用)。**不包含** PR02、PR04、PR05、PR06(PR05 已提交 #2051,但没参与本次测量)。
 
 | # | PR(GitHub) | fork 分支 / 头提交 | 提交数 | 在测量编译器里? | hpc-ops 对它的依赖 | 没有它会怎样 |
 |---|---|---|---|---|---|---|
-| PR01 | [#1985](https://github.com/flagos-ai/FlagTree/pull/1985) [BACKEND] AMD membar: fix the async-copy WAR hazard in the async-wait barrier filter | `zhangnju/FlagTree:pr1-amd-membar-async-copy-war` @ `fdcb1cf3a` | 3(`ef53e6b7e`、`eee58b2fe`、`fdcb1cf3a`;测量编译器里对应 cherry-pick 为 `5a8c2ca1b`、`5b6a34d40`、`3b28c4244`,patch-id 相同) | 是 | 正确性/稳定性:修复 `num_stages≥4` + async copy 的写后读竞争(`128,64,4,4`、`128,32,4,4` 原版 42%–100% 运行出错,PR01 后 0/320)。**hpc-ops 生产配置(`128,64,4,2`)不依赖它**,性能 ±0.4% 内。 | 原版上生产 kernel 仍正确且逐位可重复、全部 3133 个测试通过;只有把 prefill 改成 4 stage 会静默出错。注:`256,64,8,4` 在 PR01 后仍有约 4–8% 运行出错(PR01 不修这个,见 PR08) |
-| PR03 | [#1984](https://github.com/flagos-ai/FlagTree/pull/1984) [BACKEND] AMD: padded LDS layouts for CDNA4 async copy (fp8, small tiles) and shared padded layout for multi-dot loads | `zhangnju/FlagTree:pr3-amd-padded-layout-cdna4-async-copy` @ `3c198fd44` | 7(4 个上游移植 #9074 #9442 #9544 #11890 + 共享 padded 布局 + 来源注释 + S=2048 代价修复 `3c198fd44`) | 是 | **唯一对性能必需的一项**:fp8 per-tensor prefill、per-tensor / blockwise 分组 GEMM、`fuse_moe` 大 T、`gated_mla_gemm` m=16384 的数字依赖它(`ds_bpermute` 32→0,LDS 约 +1.5%)。`Utility.cpp` 与 `LowerLoops.cpp` 两处必须一起,缺后者(只有 `Utility.cpp`)时 blockwise 分组 GEMM 失去异步拷贝流水,只达到两处改动都有时的 19% [慢 81%](早先研究 G8 N4096 K7168 m2048:2740 µs 对 496 µs)。 | 见下表"不含 PR03"。正确性与确定性不受影响(原版全部测试通过)。含 S=2048 代价修复后 bf16 prefill 的编译产物与原版逐位相同(原 PR03 在 S=2048 慢 2.1%) |
-| PR08 | [#2049](https://github.com/flagos-ai/FlagTree/pull/2049) [BACKEND] AMD BlockPingpong: make 8-warp chained-dot async waits cover both warp groups' copies | `zhangnju/FlagTree:pr8-amd-blockpingpong-8warp-async-wait` @ `72a607cdd` | 1(测量编译器里为 `05a720a79`,patch-id 相同;提交时单独基于 `e9c0b247f`,与 PR01 无文件依赖) | 是 | 正确性:修复 `256,64,8,4` 在 PR01 后残留的错误结果(120/640 → 0/640)。**非 hpc-ops 生产配置**,对生产性能无影响。 | 原版/仅 PR01 上 `256,64,8,x` 配置仍有错误结果;hpc-ops 不使用这些配置 |
-| PR05 | [#2051](https://github.com/flagos-ai/FlagTree/pull/2051) [BACKEND] AMD BlockPingpong: port upstream correctness fixes (masked loads, LDS race, scaled dots, dot dominance, num_stages) | `zhangnju/FlagTree:pr5-amd-blockpingpong-correctness` @ `174f67ce7` | 6(5 个上游移植 #8906 #9027 #11208 #10585 #11765 + 来源注释) | **否**(未包含在测量编译器里) | 正确性移植;生产 prefill 三个配置的 ISA 不变(CPU 编译验证),**未在 GPU 上计时**。 | 无已知影响(推断:生产 kernel 不走这些路径) |
-| PR09 | **未提交(仅本地)**:[BACKEND] AMD range analysis: use the smallest lower bound for the loop trip count estimate | 本地分支 `pr9-amd-range-analysis-trip-count` @ `5010cd231`;测量编译器里为 `1beacc879`(patch-id `192a1d9b12f1`) | 1 | 是 | 改变 `128,64,4,2`(bf16 prefill 生产配置)的编译产物(SGPR 溢出 10→5,ISA 在 56 个 kernel 里只有 3 个 prefill kernel 与基线不同);修复 `256,64,8,2/3` 的确定性错误行(非生产配置) | A/B(A0=干净上游、A=PR01+PR03+PR08、B=再加 PR09)的原始计时在 `final_cmp/repro_pr1_3_8_9/ab_pr09/`,**没有成文结论,PR09 暂不提交**;bf16 prefill 在 B=1、S=4096–32768 比旧基线耗时增加 1.3%–2.5% 是否由它引起**未定** |
+| PR01 | [#1985](https://github.com/flagos-ai/FlagTree/pull/1985) [BACKEND] AMD membar: fix the async-copy WAR hazard in the async-wait barrier filter | `zhangnju/FlagTree:pr1-amd-membar-async-copy-war` @ `a5ac2b7b6` | 1(压成一个提交,树与原 3 个提交 `ef53e6b7e`、`eee58b2fe`、`fdcb1cf3a` 的末端逐字节相同;测量编译器里是对应的 3 个 cherry-pick `5a8c2ca1b`、`5b6a34d40`、`3b28c4244`) | 是 | 正确性/稳定性:修复 `num_stages≥4` + async copy 的写后读竞争(`128,64,4,4`、`128,32,4,4` 原版 42%–100% 运行出错,PR01 后 0/320)。**hpc-ops 生产配置(`128,64,4,2`)不依赖它**,性能 ±0.4% 内。 | 原版上生产 kernel 仍正确且逐位可重复、全部 3133 个测试通过;只有把 prefill 改成 4 stage 会静默出错。注:`256,64,8,4` 在 PR01 后仍有约 4–8% 运行出错(PR01 不修这个,见 PR08) |
+| PR03 | [#1984](https://github.com/flagos-ai/FlagTree/pull/1984) [BACKEND] AMD: padded LDS layouts for CDNA4 async copy (fp8, small tiles) and shared padded layout for multi-dot loads | `zhangnju/FlagTree:pr3-amd-padded-layout-cdna4-async-copy` @ `658af63b9` | 1(压成一个提交,树与原 7 个提交的末端 `3c198fd44` 逐字节相同:4 个上游移植 #9074 #9442 #9544 #11890 + 共享 padded 布局 + 来源注释 + S=2048 代价修复) | 是 | **唯一对性能必需的一项**:fp8 per-tensor prefill、per-tensor / blockwise 分组 GEMM、`fuse_moe` 大 T、`gated_mla_gemm` m=16384 的数字依赖它(`ds_bpermute` 32→0,LDS 约 +1.5%)。`Utility.cpp` 与 `LowerLoops.cpp` 两处必须一起,缺后者(只有 `Utility.cpp`)时 blockwise 分组 GEMM 失去异步拷贝流水,只达到两处改动都有时的 19% [慢 81%](早先研究 G8 N4096 K7168 m2048:2740 µs 对 496 µs)。 | 见下表"不含 PR03"。正确性与确定性不受影响(原版全部测试通过)。含 S=2048 代价修复后 bf16 prefill 的编译产物与原版逐位相同(原 PR03 在 S=2048 慢 2.1%) |
+| PR08 | [#2049](https://github.com/flagos-ai/FlagTree/pull/2049) [BACKEND] AMD BlockPingpong: make 8-warp chained-dot async waits cover both warp groups' copies | `zhangnju/FlagTree:pr8-amd-blockpingpong-8warp-async-wait` @ `05daa6e38` | 1(测量编译器里为 `05a720a79`,patch-id 相同;提交时单独基于 `e9c0b247f`,与 PR01 无文件依赖) | 是 | 正确性:修复 `256,64,8,4` 在 PR01 后残留的错误结果(120/640 → 0/640)。**非 hpc-ops 生产配置**,对生产性能无影响。 | 原版/仅 PR01 上 `256,64,8,x` 配置仍有错误结果;hpc-ops 不使用这些配置 |
+| PR05 | [#2051](https://github.com/flagos-ai/FlagTree/pull/2051) [BACKEND] AMD BlockPingpong: port upstream correctness fixes (masked loads, LDS race, scaled dots, dot dominance, num_stages) | `zhangnju/FlagTree:pr5-amd-blockpingpong-correctness` @ `5137e797e` | 1(压成一个提交,树与原 6 个提交的末端 `174f67ce7` 逐字节相同:5 个上游移植 #8906 #9027 #11208 #10585 #11765 + 来源注释) | **否**(未包含在测量编译器里) | 正确性移植;生产 prefill 三个配置的 ISA 不变(CPU 编译验证),**未在 GPU 上计时**。 | 无已知影响(推断:生产 kernel 不走这些路径) |
+| PR09 | [#2057](https://github.com/flagos-ai/FlagTree/pull/2057) [BACKEND] AMD range analysis: use the smallest lower bound for the loop trip count estimate | `zhangnju/FlagTree:pr9-amd-range-analysis-trip-count` @ `5010cd231`;测量编译器里为 `1beacc879`(patch-id `192a1d9b12f1`) | 1 | 是 | 改变 `128,64,4,2`(bf16 prefill 生产配置)的编译产物(ISA 在 56 个 kernel 里只有 3 个 prefill kernel 与基线不同;bf16 prefill 的 SGPR 溢出 21→16);修复 `256,64,8,2/3` 的确定性错误行(非生产配置) | A/B(A0=干净上游、A=PR01+PR03+PR08、B=再加 PR09,8 轮交替,对照噪声 ±0.3%):bf16 prefill 持平或快 0%–2.0%;kv-cache bf16 prefill 1×4096 慢 2.1%、1×2048 慢 0.5%、1×8192 起快 0.4%–0.6%;fp8 per-tensor prefill 1×4096–1×32768 慢 0.7%–1.1%、2×8192 快 2.5%;decode、分组 GEMM、per-token prefill 的 ISA 不变。此前相对旧基线的 1.3%–2.5% 偏慢在干净上游上复现不出来,推断来自旧基线编译器的差异(未重建旧基线验证) |
 
-**PR09 不能被读者直接获取**:它只在本地分支里。补丁文件:[`benchmark/amd/data/patches/0001-AMD-RangeAnalysis-take-the-smallest-lower-bound-for-.patch`](data/patches/0001-AMD-RangeAnalysis-take-the-smallest-lower-bound-for-.patch),sha256 `e76917351afad69883ba52a8fab5645cb7da211f2daff4fc0909da5904f28617`(3 行改动 + lit 期望)。不打 PR09 时,PR01+PR03+PR08 的编译器与本报告数字的差别仅限于 `128,64,4,2` 的 prefill 编译产物(是否变慢待 A/B 定论)。
+**PR09 已提交为 [#2057](https://github.com/flagos-ai/FlagTree/pull/2057),尚未合并。**补丁文件(同一提交,方便离线应用):[`benchmark/amd/data/patches/0001-AMD-RangeAnalysis-take-the-smallest-lower-bound-for-.patch`](data/patches/0001-AMD-RangeAnalysis-take-the-smallest-lower-bound-for-.patch),sha256 `e76917351afad69883ba52a8fab5645cb7da211f2daff4fc0909da5904f28617`(3 行改动 + lit 期望)。不打 PR09 时,PR01+PR03+PR08 的编译器与本报告数字的差别仅限于 `128,64,4,2` 的 prefill 编译产物,A/B 见上(最差慢 2.1%,出现在 kv-cache bf16 prefill 1×4096)。
 
 **不含 PR03(上游原版)时的预期**(取自 `flagtree_prs/hw_validation/HW_VALIDATION.md` §5.2 与 `PR3_COST_FIX.md`,上游 main `310295e32` 上的 U 对 P3 实测;"达到"= 含 PR03 的耗时 ÷ 不含 PR03 的耗时 × 100,即不含 PR03 相对含 PR03 的性能):
 
@@ -1934,10 +1934,10 @@ bf16 prefill、kv-cache bf16 prefill、fp8 per-token prefill、decode、`gemm_bf
 git clone https://github.com/flagos-ai/FlagTree.git && cd FlagTree
 git checkout -b repro-pr1-3-8-9 e9c0b247fe61a2e0b2b73692ee84d2c7c35dc72a
 git fetch origin pull/1985/head:pr01 pull/1984/head:pr03 pull/2049/head:pr08
-git cherry-pick $(git rev-list --reverse e9c0b247f..pr01)     # 3 个提交
-git cherry-pick $(git rev-list --reverse e9c0b247f..pr03)     # 7 个提交
+git cherry-pick $(git rev-list --reverse e9c0b247f..pr01)     # 1 个提交
+git cherry-pick $(git rev-list --reverse e9c0b247f..pr03)     # 1 个提交
 git cherry-pick $(git rev-list --reverse e9c0b247f..pr08)     # 1 个提交
-git am <hpc-ops>/benchmark/amd/data/patches/0001-*.patch   # PR09:仅本地补丁(尚未上游),见本仓库 benchmark/amd/data/patches/
+git fetch origin pull/2057/head:pr09 && git cherry-pick $(git rev-list --reverse e9c0b247f..pr09)   # PR09 (#2057):也可 git fetch origin pull/2057/head;离线补丁见本仓库 benchmark/amd/data/patches/
 # 2) 构建并确认导入的是这份 triton(ROCm 自带的 triton 会抢先被导入,必要时先卸载)
 FLAGTREE_BACKEND=amd MAX_JOBS=96 pip install -e . --no-build-isolation -v
 pip uninstall -y triton   # 仅当 site-packages 里残留 ROCm 官方 triton 时
@@ -1968,11 +1968,11 @@ python3 $B/report/gen_ops_perf_roofline.py --raw-dir bench_out --compare-csv $B/
 ## 16. 可复现性与诚实说明
 
 **已端到端验证的:**
-- 整合编译器(上游 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + PR09(本地提交 `1beacc879`,尚未提交到 GitHub,暂无链接))上重跑了 attention、GEMM/MoE、杂项三组全部 benchmark,并跑了完整测试(3133 passed / 91 skipped,与基线编译器相同),本文数字全部来自这次重跑。
+- 整合编译器(上游 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + [PR09 #2057](https://github.com/flagos-ai/FlagTree/pull/2057))上重跑了 attention、GEMM/MoE、杂项三组全部 benchmark,并跑了完整测试(3133 passed / 91 skipped,与基线编译器相同),本文数字全部来自这次重跑。
 - 每个 GitHub 永久链接的行号已对 `git show 34544d5:<path>` 逐个核对(必须落在 `def`/`class` 行);提交 `34544d5` 已确认在远端 `origin/amd_impl`。
 
 **未验证 / 有限制的:**
-- **PR09 还不在 GitHub 上**(仅本地提交 `1beacc879`),A/B 无成文结论;不打 PR09 的编译器(PR01+PR03+PR08)没有按本文所有 benchmark 重跑过。bf16 prefill 在 B=1、S=4096–32768 的耗时比旧基线增加 1.3%–2.5%(相对旧基线的性能 98% [慢 2%] – 99% [慢 1%])的来源未定(可能是 PR09,也可能是旧基线里那个未提交补丁的差异)。
+- **PR09 已提交为 [#2057](https://github.com/flagos-ai/FlagTree/pull/2057),尚未合并;**A/B 结果见 §15.2;不打 PR09 的编译器(PR01+PR03+PR08)没有按本文所有 benchmark 重跑过。bf16 prefill 在 B=1、S=4096–32768 的耗时比旧基线增加 1.3%–2.5%(相对旧基线的性能 98% [慢 2%] – 99% [慢 1%])在干净上游和不含 PR09 的编译器上复现不出来,推断来自旧基线编译器的差异(未重建旧基线验证)。
 - PR05(#2051)不在测量编译器里;PR01/PR08 只影响非生产配置。
 - 只测了一种 GPU(MI355X,gfx950);**gfx942 / gfx90a 未测**。只验证了 hpc-ops 自己的 kernel 与上述参考函数;hpc-ops 之外的 GEMM(用户自己的 Triton kernel)是否同样依赖 PR03 **未测**。
 - 多卡通信算子(`fuse_allreduce_rmsnorm_*`、`MulticastCommunicator`)需要多进程,**本文没有测**,无性能与 roofline 数据(见 §13)。
@@ -1990,7 +1990,7 @@ python3 $B/report/gen_ops_perf_roofline.py --raw-dir bench_out --compare-csv $B/
 |---|---|
 | 逐行数据(完整 shape 列表,含相对性能、roofline、依赖标签) | [`benchmark/amd/data/attention.csv`](data/attention.csv)、[`gemm_moe.csv`](data/gemm_moe.csv)、[`misc.csv`](data/misc.csv) |
 | 全部领先 case | [`benchmark/amd/data/ahead_cases.csv`](data/ahead_cases.csv) |
-| PR09 补丁(尚未提交到 GitHub) | [`benchmark/amd/data/patches/`](data/patches/) |
+| PR09 补丁(已提交为 #2057) | [`benchmark/amd/data/patches/`](data/patches/) |
 | 运行与空闲门控脚本 | [`benchmark/amd/run_bench.py`](run_bench.py)(`attention` / `gemm_moe` / `misc` 三组) |
 | benchmark 驱动脚本 | [`attention/`](attention/)(`bench_prefill.py`、`bench_decode.py`、`bench_blocksparse.py`)、[`gemm_moe/`](gemm_moe/)(`c1_dense.py`、`c2_ggemm.py`、`c3_*.py`、`c4_bf16.py`、`c5_mxfp8.py`)、[`misc/`](misc/)(`g_*.py`) |
 | 原始 jsonl 数据(本文数字的来源) | [`benchmark/amd/data/raw/`](data/raw/):`attention/pass{1,2}`、`gemm_moe/rep{1,2,3}`、`misc/results_post.jsonl`,另有新旧对比 `compare_all.csv`、`compare_hpc_flagged.md` 与算子清单 `ops_catalog_34544d5.md` |
