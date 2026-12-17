@@ -1,0 +1,2 @@
+{"op": "prefill_bf16", "lib": "flydsl", "variant": "tensor", "B": 1, "S": 2048, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.4, "finite": true, "cos": 0.9999982549132042, "rel_err": 0.0018682077348360678, "max_abs": 0.008184648195367572}
+{"op": "prefill_bf16", "lib": "flydsl", "variant": "tensor", "B": 2, "S": 1024, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.1, "finite": true, "cos": 0.9999982814637041, "rel_err": 0.001853954927798155, "max_abs": 0.008184644322206225}

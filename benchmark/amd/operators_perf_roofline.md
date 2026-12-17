@@ -1876,7 +1876,7 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 
 ## 15. 如何复现
 
-本节说明这些数字依赖哪些代码:hpc-ops 的哪些提交、FlagTree 的哪些 PR,以及逐步命令。benchmark 驱动脚本不在本仓库中(见 §17),其中把 hpc-ops 的 `build/lib.*`、AITER 与 FlyDSL 的源码目录写死在 `sys.path` 里,换机器需要自行调整。
+本节说明这些数字依赖哪些代码:hpc-ops 的哪些提交、FlagTree 的哪些 PR,以及逐步命令。benchmark 驱动脚本、空闲门控和本文的生成脚本都在 [`benchmark/amd/`](README.md)(见 §17):hpc-ops 取自仓库的 `build/lib.*`,AITER 与 FlyDSL 的源码目录用命令行参数 `--aiter-path`、`--flydsl-path` 传入,不写死任何本机路径。
 
 ### 15.1 hpc-ops 提交(分支 `amd_impl`,HEAD `34544d5`)
 
@@ -1946,24 +1946,23 @@ python3 -c "import triton; print(triton.__file__, triton.__version__)"   # 应�
 git clone -b amd_impl https://github.com/zhangnju/hpc-ops.git && cd hpc-ops && git checkout 34544d5
 make rocm                       # = HPC_BACKEND=rocm python3 setup.py build,生成 build/lib.*/hpc
 python3 -m pytest -q $(ls tests/test_*.py | grep -v -E 'test_comm_amd|test_fuse_allreduce')   # 本机 3133 passed / 91 skipped(通信类需多进程,排除)
-# 4) 重新跑三组 benchmark(每组脚本把 HIP_VISIBLE_DEVICES、空闲门控、TRITON_CACHE_DIR 写在脚本里;rocm-smi 序号与 HIP 序号不一致,见脚本注释,换机器需改)
-# 以下脚本在内部 benchmark 目录(hpcops_bench/final_cmp/repro_pr1_3_8_9),未包含在本仓库中
-R=<hpcops_bench>/final_cmp/repro_pr1_3_8_9
-$R/attn/run_all.sh 1; $R/attn/run_all.sh 2          # attention:prefill / blocksparse / decode,AITER 与 FlyDSL 同会话;两遍取最小值
-$R/gemm_moe/batch_post.sh                           # GEMM / MoE:3 个 rep
-for p in 1 2 3; do $R/misc/run_pass.sh $p; done     # 杂项算子:3 遍
-# 5) 重新生成本文与 CSV
-# 本文由内部脚本 gen_ops_perf_roofline.py 根据原始数据生成,脚本和原始数据不在本仓库;本仓库只带了逐行 CSV
+# 4) 重新跑三组 benchmark(用法、门控参数和输出格式见 benchmark/amd/README.md;rocm-smi 序号与 HIP 序号不一致,run_bench.py 按 PCI 总线号自动对应)
+B=benchmark/amd; ARGS="--device 0 --out-dir bench_out --aiter-path <aiter-src> --flydsl-path <flydsl-src> --max-use 5"
+for p in 1 2; do python3 $B/run_bench.py attention --pass $p $ARGS; done   # attention:prefill / blocksparse / decode,AITER 与 FlyDSL 同会话;两遍取最小值(第 1 遍先跑 reference 校验)
+for p in 1 2 3; do python3 $B/run_bench.py gemm_moe --pass $p $ARGS; done  # GEMM / MoE:3 个 rep
+for p in 1 2 3; do python3 $B/run_bench.py misc --pass $p $ARGS; done      # 杂项算子:3 遍
+# 5) 重新生成本文与 CSV(不带 --raw-dir 时读本仓库自带的原始数据 benchmark/amd/data/raw,输出与本文一致)
+python3 $B/report/gen_ops_perf_roofline.py --raw-dir bench_out --compare-csv $B/data/raw/compare_all.csv --catalog $B/data/raw/ops_catalog_34544d5.md --out /tmp/perf.md --csvdir /tmp/perf_csv
 ```
 
 预期结果:本文所有"达到对方的 X%"在重跑后应落在 ±1% 的噪声带内(几何平均);单行(尤其 <10 µs 的小 kernel、topk、AITER 的 JIT 后端)可能波动 3–5%,以多遍最小值为准。AITER 首次调用每个算子会 JIT 编译(20 秒到 20 多分钟),缓存在 `~/.aiter/build`;计时前要等 JIT 结束。
 
 ### 15.4 AITER / FlyDSL 参考值怎么复现
 
-- AITER:`<aiter-src>`,commit `300869ea28e54d093908bc405be1f13445f9fe15`,`PYTHONPATH=<aiter-src>`;需额外安装 `psutil`、`tabulate`、`einops`。
-- FlyDSL:源码 `<flydsl-src>`,commit `fb3664a827d080e073b252e5779abeaec278c30a`(工作树有无关未跟踪文件),`PYTHONPATH=<flydsl-src>`,运行库为 PyPI wheel `flydsl==0.5.5`(预编译 MLIR 绑定,`pip install flydsl==0.5.5 --no-deps`)。
+- AITER:`<aiter-src>`,commit `300869ea28e54d093908bc405be1f13445f9fe15`,用 `--aiter-path <aiter-src>` 指定(或 `PYTHONPATH=<aiter-src>`);需额外安装 `psutil`、`tabulate`、`einops`。
+- FlyDSL:源码 `<flydsl-src>`,commit `fb3664a827d080e073b252e5779abeaec278c30a`(工作树有无关未跟踪文件),用 `--flydsl-path <flydsl-src>` 指定(或 `PYTHONPATH=<flydsl-src>`),运行库为 PyPI wheel `flydsl==0.5.5`(预编译 MLIR 绑定,`pip install flydsl==0.5.5 --no-deps`)。
 - torch `2.10.0+rocm7.2.4.lw.git3d3aa833`,Python `/opt/venv`。
-- 对照函数逐个列在各节开头,调用方式见 `final_cmp/{attn,gemm_moe,misc}` 下的脚本:attention 的 `bench_prefill.py`、`bench_decode.py`;GEMM/MoE 的 `c1_dense.py`(稠密)、`c2_ggemm.py`、`c3_aiter_moe.py`、`c3_fly_moe.py`、`c3_fly_missing.py`、`c4_bf16.py`、`c5_mxfp8.py`;杂项的 `g_*.py`。
+- 对照函数逐个列在各节开头,调用方式见 `benchmark/amd/{attention,gemm_moe,misc}` 下的脚本:attention 的 `bench_prefill.py`、`bench_decode.py`;GEMM/MoE 的 `c1_dense.py`(稠密)、`c2_ggemm.py`、`c3_aiter_moe.py`、`c3_fly_moe.py`、`c3_fly_missing.py`、`c4_bf16.py`、`c5_mxfp8.py`;杂项的 `g_*.py`。
 - 所有参考值与我们的数字在**同一会话、同一 GPU、同一计时方法、同输入**下重测(不复用旧数据)。
 
 ## 16. 可复现性与诚实说明
@@ -1985,15 +1984,19 @@ for p in 1 2 3; do $R/misc/run_pass.sh $p; done     # 杂项算子:3 遍
 
 ## 17. 数据来源与重新生成
 
-本文的数字由内部 benchmark 目录里的原始数据(attention、GEMM/MoE、杂项三组的 `jsonl`)汇编而成,取每个用例多遍运行的最小值;本仓库只带以下派生文件:
+本文的数字由原始数据(attention、GEMM/MoE、杂项三组的 `jsonl`)汇编而成,取每个用例多遍运行的最小值。benchmark 驱动脚本、运行与空闲门控脚本、生成脚本和本次重跑的原始数据都在 [`benchmark/amd/`](README.md)(用法见 [`README.md`](README.md)):
 
 | 内容 | 文件 |
 |---|---|
 | 逐行数据(完整 shape 列表,含相对性能、roofline、依赖标签) | [`benchmark/amd/data/attention.csv`](data/attention.csv)、[`gemm_moe.csv`](data/gemm_moe.csv)、[`misc.csv`](data/misc.csv) |
 | 全部领先 case | [`benchmark/amd/data/ahead_cases.csv`](data/ahead_cases.csv) |
 | PR09 补丁(尚未提交到 GitHub) | [`benchmark/amd/data/patches/`](data/patches/) |
+| 运行与空闲门控脚本 | [`benchmark/amd/run_bench.py`](run_bench.py)(`attention` / `gemm_moe` / `misc` 三组) |
+| benchmark 驱动脚本 | [`attention/`](attention/)(`bench_prefill.py`、`bench_decode.py`、`bench_blocksparse.py`)、[`gemm_moe/`](gemm_moe/)(`c1_dense.py`、`c2_ggemm.py`、`c3_*.py`、`c4_bf16.py`、`c5_mxfp8.py`)、[`misc/`](misc/)(`g_*.py`) |
+| 原始 jsonl 数据(本文数字的来源) | [`benchmark/amd/data/raw/`](data/raw/):`attention/pass{1,2}`、`gemm_moe/rep{1,2,3}`、`misc/results_post.jsonl`,另有新旧对比 `compare_all.csv`、`compare_hpc_flagged.md` 与算子清单 `ops_catalog_34544d5.md` |
+| 本文生成脚本 | [`benchmark/amd/report/gen_ops_perf_roofline.py`](report/gen_ops_perf_roofline.py)(无自定义环境变量、无密钥;不跑 GPU) |
 
-**不在仓库里的:** benchmark 驱动脚本(attention 的 `bench_prefill.py`、`bench_decode.py`,GEMM/MoE 与杂项的对应脚本)、原始 `jsonl` 数据和生成本文的脚本。因此 §15.3 的第 4 步需要这些内部脚本才能原样执行。
+重新生成:`python3 benchmark/amd/report/gen_ops_perf_roofline.py --out <文件> --csvdir <目录>`,默认读 `data/raw`,生成的文本与本文逐字一致;`--raw-dir` 指向 `run_bench.py` 的 `--out-dir` 即可用新一轮数据刷新全文(`--compare-csv`、`--catalog` 仍指向 `data/raw` 里的文件)。脚本按"取最小"规则读原始数据,并对每个永久链接行号对 `--repo` 指定的仓库执行 `git show`。
 
 脚注:公开峰值(约 5 PFLOPS fp8、约 8 TB/s)未验证;若按公开峰值折算,所有 roofline 百分比会更低,本文不做。
 

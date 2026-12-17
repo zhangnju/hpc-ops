@@ -1,0 +1,2 @@
+{"op": "prefill_fp8", "lib": "flydsl", "variant": "tensor", "B": 1, "S": 2048, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.4, "finite": true, "cos": 0.9997404604372578, "rel_err": 0.022789155844818196, "max_abs": 0.062117775937435615}
+{"op": "prefill_fp8", "lib": "flydsl", "variant": "tensor", "B": 2, "S": 1024, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.1, "finite": true, "cos": 0.9997416581010383, "rel_err": 0.022740328470689256, "max_abs": 0.06211779004159523}

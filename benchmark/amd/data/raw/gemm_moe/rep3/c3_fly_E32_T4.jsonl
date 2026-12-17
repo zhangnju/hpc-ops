@@ -1,0 +1,3 @@
+{"op": "flydsl_stage1", "E": 32, "T": 4, "tile": [64, 64, 128], "eager_us": 114.49638366699219, "graph_us": 117.50244140625}
+{"op": "flydsl_stage2_atomic", "E": 32, "T": 4, "tile": [64, 64, 128], "eager_us": 56.59520149230957, "graph_us": 54.413981437683105}
+{"op": "flydsl_stage2_reduce", "E": 32, "T": 4, "tile": [64, 64, 128], "eager_us": 56.790409088134766, "graph_us": 54.46319103240967}

@@ -1,0 +1,4 @@
+{"op": "prefill_fp8", "lib": "hpc_kv", "variant": "tensor", "B": 1, "S": 2048, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 1.2, "finite": true, "cos": 0.999795706079598, "rel_err": 0.02021609055294357, "max_abs": 0.05336263157435839}
+{"op": "prefill_fp8", "lib": "hpc_kv", "variant": "token", "B": 1, "S": 2048, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.7, "finite": true, "cos": 0.9997974208557391, "rel_err": 0.02013098367150918, "max_abs": 0.05336263157435839}
+{"op": "prefill_fp8", "lib": "hpc_kv", "variant": "tensor", "B": 2, "S": 1024, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.6, "finite": true, "cos": 0.99979789716427, "rel_err": 0.020108577683344484, "max_abs": 0.05336261852735302}
+{"op": "prefill_fp8", "lib": "hpc_kv", "variant": "token", "B": 2, "S": 1024, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.7, "finite": true, "cos": 0.9997997188600989, "rel_err": 0.02001771080683463, "max_abs": 0.05336261852735302}

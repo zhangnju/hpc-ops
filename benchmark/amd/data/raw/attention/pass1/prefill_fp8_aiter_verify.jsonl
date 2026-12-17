@@ -1,0 +1,2 @@
+{"op": "prefill_fp8", "lib": "aiter", "variant": "tensor", "B": 1, "S": 2048, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.0, "finite": true, "cos": 0.9997863611016933, "rel_err": 0.02067317668359725, "max_abs": 0.05336263157435839}
+{"op": "prefill_fp8", "lib": "aiter", "variant": "tensor", "B": 2, "S": 1024, "HQ": 32, "HKV": 4, "D": 128, "first_call_s": 0.0, "finite": true, "cos": 0.9997914742959081, "rel_err": 0.02042496951809153, "max_abs": 0.05336261852735302}

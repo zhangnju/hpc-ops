@@ -1,0 +1,11 @@
+{"op": "fly_missing", "E": 32, "T": 1, "sort": {"eager_us": 9.8, "graph_us": 5.6}, "quant_x": {"eager_us": 6.5, "graph_us": 2.3}, "quant_stage1_out": {"eager_us": 6.7, "graph_us": 2.3}}
+{"op": "fly_missing", "E": 32, "T": 2, "sort": {"eager_us": 9.1, "graph_us": 5.7}, "quant_x": {"eager_us": 6.4, "graph_us": 2.4}, "quant_stage1_out": {"eager_us": 7.0, "graph_us": 2.3}}
+{"op": "fly_missing", "E": 32, "T": 4, "sort": {"eager_us": 9.1, "graph_us": 5.7}, "quant_x": {"eager_us": 6.6, "graph_us": 2.5}, "quant_stage1_out": {"eager_us": 6.6, "graph_us": 2.3}}
+{"op": "fly_missing", "E": 32, "T": 8, "sort": {"eager_us": 9.2, "graph_us": 5.5}, "quant_x": {"eager_us": 6.6, "graph_us": 2.6}, "quant_stage1_out": {"eager_us": 6.6, "graph_us": 2.4}}
+{"op": "fly_missing", "E": 32, "T": 16, "sort": {"eager_us": 9.8, "graph_us": 5.7}, "quant_x": {"eager_us": 6.6, "graph_us": 2.6}, "quant_stage1_out": {"eager_us": 6.6, "graph_us": 2.3}}
+{"op": "fly_missing", "E": 32, "T": 32, "sort": {"eager_us": 11.2, "graph_us": 6.6}, "quant_x": {"eager_us": 6.5, "graph_us": 2.7}, "quant_stage1_out": {"eager_us": 6.5, "graph_us": 2.4}}
+{"op": "fly_missing", "E": 32, "T": 64, "sort": {"eager_us": 14.3, "graph_us": 7.9}, "quant_x": {"eager_us": 6.6, "graph_us": 2.7}, "quant_stage1_out": {"eager_us": 6.6, "graph_us": 2.6}}
+{"op": "fly_missing", "E": 32, "T": 256, "sort": {"eager_us": 12.1, "graph_us": 6.4}, "quant_x": {"eager_us": 6.7, "graph_us": 2.9}, "quant_stage1_out": {"eager_us": 8.1, "graph_us": 3.7}}
+{"op": "fly_missing", "E": 32, "T": 1024, "sort": {"eager_us": 16.4, "graph_us": 10.7}, "quant_x": {"eager_us": 10.8, "graph_us": 4.7}, "quant_stage1_out": {"eager_us": 14.5, "graph_us": 9.6}}
+{"op": "fly_missing", "E": 32, "T": 4096, "sort": {"eager_us": 16.2, "graph_us": 12.4}, "quant_x": {"eager_us": 25.0, "graph_us": 14.7}, "quant_stage1_out": {"eager_us": 53.8, "graph_us": 31.0}}
+{"op": "fly_missing", "E": 32, "T": 16384, "sort": {"eager_us": 49.4, "graph_us": 33.7}, "quant_x": {"eager_us": 88.2, "graph_us": 62.1}, "quant_stage1_out": {"eager_us": 154.9, "graph_us": 133.5}}
