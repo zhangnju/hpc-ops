@@ -2,7 +2,7 @@ from lib import *
 import hpc
 
 wait_idle(tries=30)
-FP8_TF = 3900.0
+BF16_TF = 1840.0  # measured bf16 MFMA ceiling; the OAM gemm multiplies bf16 qflat by bf16 kflat
 torch.manual_seed(0)
 
 
@@ -64,13 +64,13 @@ for B, S, HQ, HKV in ((1, 32768, 32, 4), (4, 16384, 32, 4), (1, 131072, 32, 4)):
                         impl="hpc stem_oam_gemm (causal) [TFLOPS]",
                         us=r["us"],
                         tflops=round(tf, 1),
-                        pct_mfma=round(100 * tf / FP8_TF, 1),
-                        note="vs 3.9 PF measured fp8 MFMA ceiling",
+                        pct_mfma=round(100 * tf / BF16_TF, 1),
+                        note="vs 1.84 PF measured bf16 MFMA ceiling (bf16 operands)",
                     )
                 )
                 + "\n"
             )
-        log(f"    stem_oam_gemm {tf:.0f} TFLOPS = {100*tf/FP8_TF:.1f}% of fp8 MFMA ceiling")
+        log(f"    stem_oam_gemm {tf:.0f} TFLOPS = {100*tf/BF16_TF:.1f}% of bf16 MFMA ceiling")
     del k8, v8, q8, qs, kflat, qflat
 # ---- tpd ----
 for B, Hq, Qb in ((1, 32, 128), (1, 32, 512), (4, 32, 256), (1, 32, 1024)):

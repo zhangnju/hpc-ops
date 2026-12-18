@@ -564,14 +564,16 @@ def misc_rows(D, TF):
                         small_ws=hr["bytes"] < SMALL_MB * 1e6,
                         latency_bound=hus < LAT_US,
                         tflops=t["tflops"] if t else None,
-                        pct_fp8_mfma=t["pct_mfma"] if t else None,
+                        pct_fp8_mfma=None,
                         note=hr.get("note", ""),
                     )
                 )
-                if t:  # compute-bound operator: roofline against the fp8 MFMA ceiling
+                if (
+                    t
+                ):  # compute-bound operator (bf16 operands): roofline against the bf16 MFMA ceiling
                     rows[-1].update(
                         bound="compute",
-                        roof_pct=t["pct_mfma"],
+                        roof_pct=100 * t["tflops"] / CEIL_BF16,
                         achieved=t["tflops"],
                         unit="TFLOPS",
                         small_ws=False,
@@ -981,7 +983,7 @@ def sec_attention(attn, SEC):
         body,
     ) + [""]
     out += [
-        f"roofline:占 fp8 峰值 {roof_cell(rr)};块稀疏的有效计算量小、调度与 mask 开销占比高,远离 roofline。",
+        f"roofline:占 fp8 峰值 {roof_cell(rr)};keep=1 时已接近稠密 fp8 prefill(约低 8%–11%);keep 越低,每个 program 的固定开销(加载 Q、写 O、调度,8K 约 47 µs、32K 约 200 µs)占比越高,仍低于稠密。",
         "",
     ]
     # decode
@@ -2474,7 +2476,7 @@ def ahead_summary(H):
         "prefill": "Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理(status 第 28 节,推断);paged 另有分页开销",
         "decode": "mtp=2 与大 batch 需要 K/V 直入 MFMA 寄存器等更底层的控制(status 第 27 节,推断)",
         "gemm_bf16xfp32": "我们做两次 GEMM 取 fp32 精度,参考一次;不是同口径",
-        "gated_mla_gemm": "未优化(status 第 27 节)",
+        "gated_mla_gemm": "m≤256 已调优,m≥1024 仍落后 17%–22%(受限于该编译器能稳定构建的 tile / 调度)",
         "topk": "缺 LDS 原子与显式 wave 扫描(status 第 27 节,推断)",
         "reduce": "FlyDSL 的 reduction kernel 更小,小 S 落后",
         "fuse_moe_blockwise": "blockwise 大 T 离 roofline 比 per-tensor 更远",
@@ -2603,7 +2605,7 @@ def sec_summary(H, attn, gmr, misc, num):
     g.append(
         (
             "`gated_mla_gemm`",
-            f"对 AITER+门控 {rg([r['rel_vs_aiter_pct'] for r in gg])},对 FlyDSL+门控 {rg([r['rel_vs_flydsl_pct'] for r in gg])};roofline {roof_cell(gg)}。未优化(status 第 27 节)。",
+            f"对 AITER+门控 {rg([r['rel_vs_aiter_pct'] for r in gg])},对 FlyDSL+门控 {rg([r['rel_vs_flydsl_pct'] for r in gg])};roofline {roof_cell(gg)}。m≤256 已调优(提交 `0ad1086`),m≥1024 仍落后。",
         )
     )
     tk = [r for r in misc if r["op"] == "topk" and "hpc topk (workspace)" in r["hpc_impl"]]
@@ -2755,6 +2757,30 @@ COMMITS = [  # (hash, subject, what it changes, operators / numbers it moves (fr
         "仅格式化(AST 不变)",
         "不改变性能(见 §0:提交前后同树逐字节相同)",
     ),
+    (
+        "7453963",
+        "speed up the OAM gemm and the q/kv prep kernels (STEM)",
+        "完全在因果对角线上方的 tile 直接写 -inf 并跳过 K 循环;操作数下标钳位,K 循环无掩码加载;一维 grid + XCD 感知的 tile 顺序;按 64×64 tile 数选 tile 尺寸(64×64 / 64×128×128 / 128×128×64);prep_q、prep_kv 改用 [8,16,128] 三维加载直接求和(避免经 LDS 的布局转换归约)",
+        "`stem_oam_gemm`(B=1 S=32768 18.6→17.5 µs,B=4 S=16384 26.2→16.9 µs,S=131072 232→109 µs)、`stem_oam_prep_varlen_q`(减少 58%–62%)、`stem_oam_prep_paged_kv`(减少 24%–41%)、`stem_paged_kv`(减少 29%–53%);`stem_tpd` 未改;`qflat` 最多差 1 个 bf16 ulp,`kflat`/`vbias` 逐位一致",
+    ),
+    (
+        "ffece37",
+        "compact the block mask and pipeline the block-sparse fp8 prefill",
+        "新增 `_active_cols` 小 kernel 把每行 128×128 掩码压成按序的活动 KV 列表;专用块稀疏 kernel 按计数循环先跑无掩码步再跑少数带掩码步并提前预取下一列;tile 沿用稠密 per-tensor(128 宽、异步拷贝、`waves_per_eu=2`);页号读取加可选的 `UNIFORM_PAGE`(BN 整除页大小时用标量);per-token K 用 64 宽 3 stage;稠密 kernel 去掉掩码参数",
+        "`attention_with_kvcache_blocksparse_prefill_fp8`(两种变体):耗时减少 32%–71%(15 个形状),占 fp8 上限 20%–27% → 36%–42%(keep=1);per-token K 输出与之前逐位一致;稠密 fp8 prefill 同卡 A/B 无差别(±0.1%)",
+    ),
+    (
+        "0ad1086",
+        "tune gated_mla_gemm tiles and drop the K mask on the fast path",
+        "按 m 分 4 档(≤128、≤256、≤512、>512)选 (BM, BN, BK, warps, stages, GROUP_M);BK 整除 K 时用无 K 掩码的 kernel,否则回退原带掩码 kernel;>512 档 GROUP_M 16→8",
+        "`gated_mla_gemm`(N=16384 K=6144):m=16 51.6→45.6 µs、m=64 56.4→48.1 µs、m=256 105.7→78.4 µs、m≥1024 提升 0.5%–3.8%;数值与之前一致(相对 L2 误差 4 位有效数字不变)",
+    ),
+    (
+        "0d7501b",
+        "tune the gemm_bf16xfp32 ROCm tile and split-K tables",
+        "`_bf16xfp32_config` 改为按 m 分档的两张表(窄 n≤512、宽 n>512),每行 (m 上界, BM, BN, BK, warps, split_k);大 m 用 256×128×64 8 warp,小 m 用更深的 split-K;删除未使用的 `_num_cus`;kernel 本体和数值不变",
+        "`gemm_bf16xfp32`:14 个形状全部变快(耗时减少 0.4%–35%,n=2048 m=256 30.2→19.7 µs),对 AITER 单次参考几何平均 65% → 74%;相对 L2 误差约 2.5e-6 不变",
+    ),
 ]
 EARLY = [
     ("f49bf54", "topk gather 配置按 launch 宽度选择"),
@@ -2821,7 +2847,7 @@ def static_repro(H_agree):
         "",
         "### 15.1 hpc-ops 提交(分支 `amd_impl`,HEAD `34544d5`)",
         "",
-        f"测量用的源码树就是 `34544d5`(树 id `f59ecc6ada20…`,与改写历史前的 `60d3d5a`、`8695ff9` **逐字节相同**:三者的 `git rev-parse <h>^{{tree}}` 一致,所以旧报告里的哈希指同一份代码;历史经 filter-branch 改写,**哈希与旧笔记不同**)。`origin/amd_impl` 的远端头已核对为 `34544d5`(`git ls-remote origin refs/heads/amd_impl`)。"
+        f"除 STEM、块稀疏 fp8 prefill、`gated_mla_gemm`、`gemm_bf16xfp32` 四个算子(在含 `7453963`、`ffece37`、`0ad1086`、`0d7501b` 的树上重测;这四个提交只改 `oam.py`、`prefill_fp8.py`、`gemm.py` 三个文件)外,测量用的源码树就是 `34544d5`(树 id `f59ecc6ada20…`,与改写历史前的 `60d3d5a`、`8695ff9` **逐字节相同**:三者的 `git rev-parse <h>^{{tree}}` 一致,所以旧报告里的哈希指同一份代码;历史经 filter-branch 改写,**哈希与旧笔记不同**)。`origin/amd_impl` 的远端头已核对为 `34544d5`(`git ls-remote origin refs/heads/amd_impl`)。"
         "`build/lib.*/hpc` 下的 `hpc/*.py` 与 `src/*/amd/*.py` 与该树逐文件 `cmp` 一致。",
         "",
     ]
@@ -2830,7 +2856,7 @@ def static_repro(H_agree):
         [[f"[`{h}`]({GH}/commit/{h})", f"{s}:{w}", o] for h, s, w, o in COMMITS],
     ) + [""]
     out += [
-        "这 8 个性能提交加 1 个格式化提交都在 2026-12-16 的同一天;此前 2026-12-10 还有 6 个小性能提交:"
+        "前 8 个性能提交加 1 个格式化提交都在 2026-12-16 的同一天,后 4 个(STEM、块稀疏 fp8 prefill、`gated_mla_gemm`、`gemm_bf16xfp32`)在 2026-12-18 摘进 `amd_impl`;此前 2026-12-10 还有 6 个小性能提交:"
         + "、".join(f"[`{h}`]({GH}/commit/{h})({d})" for h, d in EARLY)
         + '。算子的功能提交(`feat(amd): add ...`)在更早的历史里,按算子见 `git log amd_impl -- src/<op>/amd`。各算子的"提速来自哪个提交"见上表最后一列;一个算子的最终数字是这些提交的累计结果。',
         "",
@@ -2958,7 +2984,7 @@ EXEC_SUMMARY = [
     "",
     "### 这段时间做了什么",
     "",
-    "- **hpc-ops(分支 `amd_impl`,`34544d5`):** 在 AMD 后端上对 attention(prefill、decode)、FP8 分组 GEMM 与稠密 blockwise GEMM、`fuse_moe`、topk、RoPE + KV 写入、iHC、激活与归一化做了性能优化,共 8 个性能提交加 1 个格式化提交(提交清单和每个提交拉动的算子见 §15.1);同时校验了正确性(完整测试 3133 通过 / 91 跳过)。",
+    "- **hpc-ops(分支 `amd_impl`,`34544d5` 加最近 4 个提交):** 在 AMD 后端上对 attention(prefill、decode)、FP8 分组 GEMM 与稠密 blockwise GEMM、`fuse_moe`、topk、RoPE + KV 写入、iHC、激活与归一化做了性能优化,共 12 个性能提交加 1 个格式化提交(最近一轮 4 个:STEM、块稀疏 fp8 prefill、`gated_mla_gemm`、`gemm_bf16xfp32`;提交清单和每个提交拉动的算子见 §15.1);同时校验了正确性(完整测试 3133 通过 / 91 跳过)。",
     "- **FlagTree 编译器:** 在 hpc-ops 的优化与测试中发现并定位了编译器问题,向 `flagos-ai/FlagTree` 提交了 5 个 PR:#1985(membar 写后读修复)、#1984(CDNA4 异步拷贝 padded LDS 布局,其中包含对 bf16 prefill S=2048 变慢的修复)、#2049(8 warp BlockPingpong 的 `async_wait` 修复)、#2051(BlockPingpong 正确性修复的上游移植)、[#2057](https://github.com/flagos-ai/FlagTree/pull/2057)(range analysis trip count 修复,PR09)。其中 #1984、#1985 已于 2026-12-17 合并进 FlagTree main(合并提交 `92ffd056d`、`2f003bd86`)。对 hpc-ops 的性能真正必需的只有 PR03,其余是正确性或稳定性修复(§15.2)。",
     "- **对比与复现:** 在同一台机器、同一会话里与 AITER、FlyDSL 对比,并用上游 `e9c0b247f` 加上述 PR 的编译器完整重跑了 attention、GEMM/MoE、其他算子三组 benchmark;§15 给出了 hpc-ops 提交、FlagTree PR 与逐步命令。",
     "",
@@ -2979,7 +3005,7 @@ EXEC_SUMMARY = [
     "",
     "**依赖与前提:** fp8 prefill、分组 GEMM 和 `fuse_moe` 的领先依赖 FlagTree 的 padded LDS 布局改动(PR03,#1984);没有它,fp8 prefill 慢 16%–36%、分组 GEMM 慢 1.7%–11%(§15)。这些数字使用的是 §15 给出的整合编译器和 hpc-ops 提交,复现步骤见 §15。",
     "",
-    "**仍然落后的(完整列表见 §14 C):** fp8 per-token K prefill(对 AITER 的 per-tensor 类比,从不领先)、`gated_mla_gemm`(从不领先,AITER 的 80% [慢 20%])、topk(对 AITER 66%–72%)、大序列 prefill、mtp=2 的 decode 在 B=1 和大 batch 时低至 58%–66%、大 m 的 blockwise GEMM。",
+    "**仍然落后的(完整列表见 §14 C):** fp8 per-token K prefill(对 AITER 的 per-tensor 类比,从不领先)、`gated_mla_gemm` 的大 m(m≥1024,对 AITER 78%–83%)、topk(对 AITER 66%–72%)、大序列 prefill、mtp=2 的 decode 在 B=1 和大 batch 时低至 58%–66%、大 m 的 blockwise GEMM。",
     "",
 ]
 
@@ -2995,7 +3021,7 @@ def sec0(agree):
         "### 硬件与软件",
         "",
         "- 硬件:AMD Instinct MI355X(gfx950,256 CU,8 XCD)。",
-        "- hpc-ops:`34544d5`(分支 `amd_impl`,`origin/amd_impl` 头),工作树干净(仅有未跟踪的 `.claude/`),`build/lib.*/hpc` 与源码一致(见 §15.1)。",
+        "- hpc-ops:`34544d5` 加 `7453963`、`ffece37`、`0ad1086`、`0d7501b`(分支 `amd_impl`;`34544d5` 是此前性能数字所用的树,后四个提交只影响 STEM、块稀疏 fp8 prefill、`gated_mla_gemm`、`gemm_bf16xfp32`,这四个算子已重测),工作树干净(仅有未跟踪的 `.claude/`),`build/lib.*/hpc` 与源码一致(见 §15.1)。",
         "- 编译器:FlagTree `0.8.0+amd.git1beacc87`(Triton 3.6.0)= 上游 `flagos-ai/FlagTree` `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + [PR09 #2057](https://github.com/flagos-ai/FlagTree/pull/2057)(分支 `repro-pr1-3-8-9`,头 `1beacc879`)。torch `2.10.0+rocm7.2.4.lw.git3d3aa833`。",
         "- 参考库:AITER `<aiter-src>` @ `300869ea2`(`PYTHONPATH`);FlyDSL 源码 `<flydsl-src>` @ `fb3664a82` + PyPI `flydsl==0.5.5`。对照到哪个函数见各节开头。",
         "",
@@ -3141,7 +3167,7 @@ def main():
     doc = [
         "# hpc-ops 在 AMD MI355(gfx950)上的算子:接口、性能(对 AITER / FlyDSL)与 roofline",
         "",
-        f"hpc-ops `{COMMIT}`(分支 `amd_impl`)· 整合编译器 FlagTree(上游 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + [PR09 #2057](https://github.com/flagos-ai/FlagTree/pull/2057))· AITER `300869ea2` · FlyDSL `fb3664a82` · MI355X。"
+        f"hpc-ops `{COMMIT}` 加最近 4 个优化提交(分支 `amd_impl`)· 整合编译器 FlagTree(上游 `e9c0b247f` + [PR01 #1985](https://github.com/flagos-ai/FlagTree/pull/1985) + [PR03 #1984](https://github.com/flagos-ai/FlagTree/pull/1984) + [PR08 #2049](https://github.com/flagos-ai/FlagTree/pull/2049) + [PR09 #2057](https://github.com/flagos-ai/FlagTree/pull/2057))· AITER `300869ea2` · FlyDSL `fb3664a82` · MI355X。"
         f""
         "阅读顺序:摘要 → §0 口径(含相对性能的定义)→ §1 性能摘要 → §1A 我们领先的 case 清单 → §2 算子与代码链接 → §3–§13 分类详情 → §14 汇总(更快/更慢/离 roofline)→ **§15 如何复现(hpc-ops 提交与 FlagTree PR)** → §16 诚实说明 → §17 数据来源。",
         "",
