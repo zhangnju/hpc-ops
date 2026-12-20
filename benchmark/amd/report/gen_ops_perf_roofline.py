@@ -1655,7 +1655,7 @@ def headline(attn, gmr, misc):
             "decode_fp8_pertensor",
             "fp8 per-tensor decode",
             "§3.7",
-            "AITER HIP fp8 精度较低",
+            "AITER HIP fp8 精度较低;对 AITER 的最好 case 是对其 HIP 路径,同形状 FlyDSL 更快",
             False,
             f"{cl('903cd7a')};FlagTree 不依赖(decode 在原版编译器上 ±1%)",
             "903cd7a",
@@ -1798,7 +1798,7 @@ def headline(attn, gmr, misc):
             for x in r
         ],
         r,
-        "我们 2 次 GEMM 得 fp32 精度,参考 1 次",
+        "我们 2 次 GEMM 得 fp32 精度,参考 1 次;对 AITER 的 3 个领先是对其'没有调优配置'的兜底路径(hipBLASLt / skinny kernel)",
         "无专门性能提交(功能提交)",
         "—",
     )
@@ -1825,7 +1825,7 @@ def headline(attn, gmr, misc):
             for x in r
         ],
         r,
-        "参考 = GEMM + torch 门控",
+        "参考 = GEMM + torch 门控;领先主要来自省掉参考的门控 kernel,对 AITER 单纯 GEMM 在 m≥1024 仍落后(m=1024 约 67%),只有 m=256 例外",
         "无专门性能提交",
         "—",
     )
@@ -1883,7 +1883,7 @@ def headline(attn, gmr, misc):
                 if x.get("flydsl_us")
             ],
             r,
-            "FlyDSL 为估算;E=256 无 FlyDSL",
+            "FlyDSL 为估算(含 AITER 多出的排序与两次量化 kernel,扣掉后 T≤256 的领先大部分消失);E=256 无 FlyDSL",
             dep,
             tag,
         )
@@ -1927,7 +1927,7 @@ def headline(attn, gmr, misc):
         "count_and_gather",
         ("hpc count_and_gather", "index_select"),
         None,
-        "唯一口径对齐的一项",
+        "代理里含 3 个胶水 kernel(profiler);S=4096 我们自己的 gather 比 torch 慢约 9%;`fuse_moe` 不走这个 gather",
         f"{cl('28c7237')}(gather 重写、三 launch 排序)",
         "28c7237",
     )
@@ -1949,7 +1949,7 @@ def headline(attn, gmr, misc):
         "reduce",
         ("identity pos", "moe_sum"),
         ("identity pos", "compile_moe_reduction"),
-        "K=8 时 AITER 退化为 torch.sum",
+        "K=8 时 AITER 退化为 torch.sum;K=4 S=4096 的领先落在 MALL 常驻的工作集上,K=8 大 S 比 torch.sum 慢约 11%",
         "无专门性能提交(功能提交)",
         "—",
     )
@@ -2144,7 +2144,7 @@ def headline(attn, gmr, misc):
         "fused_sampler",
         ("temp-only", "random_sample"),
         None,
-        "AITER 为 kernel 时间,B=1 差距主要是启动开销",
+        "B=1 的差距来自 AITER `random_sample` 是单 block 串行 kernel(grid=[1],51 µs),不是启动开销;B=256 持平(profiler 实测)",
         "无专门性能提交(功能提交)",
         "—",
     )
@@ -2996,7 +2996,7 @@ EXEC_SUMMARY = [
     "",
     "- **MoE / 分组 GEMM(FP8):** 分组 GEMM 对 FlyDSL 在 9/10 个形状领先,几何平均 per-tensor 134% [快 34%]、blockwise 121% [快 21%],最好 164% [快 64%](注意 FlyDSL 的 stage 还含 gather/SiLU/reduce,口径对我们有利)。`fuse_moe` per-tensor 对 AITER 在 24/33 个形状领先,几何平均 110% [快 10%],最好 152% [快 52%](E=128, T=16384),roofline 约 95%;`fuse_moe_blockwise` 对 AITER 最好 201% [快 101%](E=128, T=16384),几何平均 105% [快 5%]。",
     "- **稠密 blockwise GEMM(对 AITER 5 个后端中最快者):** 冷权重几何平均 119% [快 19%],m ≤ 1024 时在 17/36 个形状领先,最好 415% [快 315%](1536×8192, m=1);m ≥ 4096 时落后 14%–25%,因为 AITER 最快的后端使用预混洗权重。",
-    "- **访存型小算子:** RoPE + KV 写入对 AITER 默认配置 6/8 个形状领先,几何平均 199% [快 99%],最好 372% [快 272%];RMSNorm(输出 fp8)对 AITER 12/12 领先,几何平均 170% [快 70%];`count_and_gather` 对 AITER 排序 + gather 的代理 4/4 领先,几何平均 161% [快 61%];`reduce` 对 AITER 3/5 领先(120% [快 20%]);iHC head 6/6 领先(124% [快 24%]);`act_mul_and_quant` 对 per-128 动态量化 4/4 领先(150% [快 50%])。其中 RMSNorm、动态量化相关行的输出类型或量化约定与参考不同,RoPE 的 `clear_tail=False` 变体只在无人读 KV 尾部时有效,采样器 B=1 的大幅领先主要来自启动开销,这些都已在各行标注。",
+    "- **访存型小算子:** RoPE + KV 写入对 AITER 默认配置 6/8 个形状领先,几何平均 199% [快 99%],最好 372% [快 272%];RMSNorm(输出 fp8)对 AITER 12/12 领先,几何平均 170% [快 70%];`count_and_gather` 对 AITER 排序 + gather 的代理 4/4 领先,几何平均 161% [快 61%](代理含 3 个胶水 kernel,S=4096 我们自己的 gather 比 torch 慢约 9%);`reduce` 对 AITER 3/5 领先(120% [快 20%],部分落在 MALL 常驻的工作集上,K=8 大 S 比 `torch.sum` 慢约 11%);iHC head 6/6 领先(124% [快 24%]);`act_mul_and_quant` 对 per-128 动态量化 4/4 领先(150% [快 50%])。其中 RMSNorm、动态量化相关行的输出类型或量化约定与参考不同,RoPE 的 `clear_tail=False` 变体只在无人读 KV 尾部时有效,采样器 B=1 的大幅领先来自 AITER `random_sample` 的单 block 串行 kernel;`gated_mla_gemm` 的领先主要来自省掉参考的门控 kernel,`gemm_bf16xfp32` 对 AITER 的领先是对其无调优配置的兜底路径,`fuse_moe` per-tensor 对 FlyDSL 的估算在小 T 时含 AITER 多出的 kernel;这些都已在各行标注。",
     "",
     "**部分形状领先的(以小序列 / 小批量为主):**",
     "",
