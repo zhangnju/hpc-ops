@@ -105,11 +105,11 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 
 - **GEMM / MoE 算子(FP8):** 分组 GEMM 算子(`group_gemm_pertensor_fp8`、`group_gemm_blockwise_fp8`)对 FlyDSL 的 MoE stage 在 9/10 个形状更快,几何平均 per-tensor 134% [快 34%]、blockwise 121% [快 21%],最好 164% [快 64%](注意 FlyDSL 的 stage 还含 gather/SiLU/reduce,口径对我们有利)。融合 MoE 算子 `fuse_moe`(per-tensor fp8)对 AITER 在 24/33 个 (E, T) 形状更快,几何平均 110% [快 10%],最好 152% [快 52%](E=128, T=16384),roofline 约 95%;`fuse_moe_blockwise` 对 AITER 最好 201% [快 101%](E=128, T=16384),几何平均 105% [快 5%]。
 - **`group_gemm_blockwise_fp8`(G=1 稠密 blockwise fp8 GEMM,对 AITER 5 个后端中最快者):** 冷权重几何平均 119% [快 19%],m ≤ 1024 时在 17/36 个形状更快,最好 415% [快 315%](1536×8192, m=1);m ≥ 4096 时落后 14%–25%,因为 AITER 最快的后端使用预混洗权重。
-- **访存型小算子:** `rope_norm_store_kv` 对 AITER 默认配置 6/8 个形状更快,几何平均 199% [快 99%],最好 372% [快 272%];`fused_rmsnorm_with_scale`(输出 fp8)对 AITER 12/12 更快,几何平均 170% [快 70%];`count_and_gather` 对 AITER 排序 + gather 的代理 4/4 更快,几何平均 161% [快 61%](代理含 3 个胶水 kernel,S=4096 我们自己的 gather 比 torch 慢约 9%);`reduce` 对 AITER 3/5 更快(120% [快 20%],部分落在 MALL 常驻的工作集上,K=8 大 S 比 `torch.sum` 慢约 11%);`fuse_ihc_head` 6/6 更快(124% [快 24%]);`act_mul_and_quant` 对 per-128 动态量化 4/4 更快(150% [快 50%])。其中 `fused_rmsnorm_with_scale`、动态量化相关行的输出类型或量化约定与参考不同,`rope_norm_store_kv` 的 `clear_tail=False` 变体只在无人读 KV 尾部时有效,采样算子 `fused_sampler` 在 B=1 的大幅领先来自 AITER `random_sample` 的单 block 串行 kernel;`gated_mla_gemm` 的领先主要来自省掉参考的门控 kernel,`gemm_bf16xfp32` 对 AITER 的领先是对其无调优配置的兜底路径,`fuse_moe` per-tensor 对 FlyDSL 的估算在小 T 时含 AITER 多出的 kernel;这些都已在各行标注。
+- **访存型小算子:** `rope_norm_store_kv` 对 AITER 默认配置 8/8 个形状更快,几何平均 217% [快 117%],最好 386% [快 286%];`fused_rmsnorm_with_scale`(输出 fp8)对 AITER(bf16 输出)12/12 更快,几何平均 180% [快 80%];`count_and_gather` 对 AITER 排序 + gather 的代理 4/4 更快,几何平均 161% [快 61%](代理含 3 个胶水 kernel,S=4096 我们自己的 gather 比 torch 慢约 9%);`reduce` 对 AITER 3/5 更快(120% [快 20%],部分落在 MALL 常驻的工作集上,K=8 大 S 比 `torch.sum` 慢约 11%);`fuse_ihc_head` 6/6 更快(124% [快 24%]);`act_mul_and_quant` 对 per-128 动态量化 4/4 更快(150% [快 50%])。其中 `fused_rmsnorm_with_scale`、动态量化相关行的输出类型或量化约定与参考不同,`rope_norm_store_kv` 的 `clear_tail=False` 变体只在无人读 KV 尾部时有效,采样算子 `fused_sampler` 在 B=1 的大幅领先来自 AITER `random_sample` 的单 block 串行 kernel;`gated_mla_gemm` 的领先主要来自省掉参考的门控 kernel,`gemm_bf16xfp32` 对 AITER 的领先是对其无调优配置的兜底路径,`fuse_moe` per-tensor 对 FlyDSL 的估算在小 T 时含 AITER 多出的 kernel;这些都已在各行标注。
 
 **部分形状领先的(以小序列 / 小批量为主):**
 
-- **attention prefill 阶段的算子**(`attention_prefill_bf16`、`attention_with_kvcache_prefill_bf16/fp8`;注意这是单个 attention 算子,不是整个模型的 prefill):对 AITER,`attention_prefill_bf16` 和 `attention_with_kvcache_prefill_fp8`(K/V per-tensor)在 B=1、S ≤ 2048 的形状更快(最好分别 154% [快 54%]、150% [快 50%]),大序列落后(`attention_prefill_bf16` 在 15 个形状上的几何平均 91% [慢 9%],`attention_with_kvcache_prefill_fp8` per-tensor 85% [慢 15%]);对 FlyDSL(按修正后的计时重测),`attention_prefill_bf16` 只在 1/15 个形状更快(B=1 S=1024,114% [快 14%]),15 个形状的几何平均 91% [慢 9%];`attention_with_kvcache_prefill_bf16`(paged KV)0/15,84% [慢 16%]。
+- **attention prefill 阶段的算子**(`attention_prefill_bf16`、`attention_with_kvcache_prefill_bf16/fp8`;注意这是单个 attention 算子,不是整个模型的 prefill):对 AITER,`attention_prefill_bf16` 和 `attention_with_kvcache_prefill_fp8`(K/V per-tensor)在 B=1、S ≤ 2048 的形状更快(最好分别 154% [快 54%]、150% [快 50%]),大序列落后(`attention_prefill_bf16` 在 15 个形状上的几何平均 91% [慢 9%],`attention_with_kvcache_prefill_fp8` per-tensor 85% [慢 15%]);对 FlyDSL(按修正后的计时重测),`attention_prefill_bf16` 只在 1/15 个形状更快(B=1 S=1024,114% [快 14%]),15 个形状的几何平均 91% [慢 9%];`attention_with_kvcache_prefill_bf16`(paged KV)1/15,85% [慢 15%]。
 - **attention decode 阶段的算子**(`attention_decode_bf16`、`attention_decode_fp8`;同样是单个 attention 算子):`attention_decode_fp8`(K per-tensor)对 AITER 和 FlyDSL 各在 17/60 个形状更快(60 个 (mtp, B, ctx) 组合),最好分别 139% [快 39%](mtp=2, B=8, ctx=32768)和 190% [快 90%](mtp=0, B=1, ctx=16384);`attention_decode_bf16` 对 AITER 在 16/60 个形状更快(最好 111% [快 11%]);几何平均 92%–97%,接近持平。
 
 **依赖与前提:** `attention_with_kvcache_prefill_fp8`、分组 GEMM 和 `fuse_moe` 这些算子的领先依赖 FlagTree 的 padded LDS 布局改动(PR03,#1984);没有它,`attention_with_kvcache_prefill_fp8`(K/V per-tensor)的单次耗时慢 16%–36%、分组 GEMM 算子慢 1.7%–11%(§15)。这些数字使用的是 §15 给出的整合编译器和 hpc-ops 提交,复现步骤见 §15。
@@ -129,7 +129,7 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 | 类别 | 算子(注册名与变体) | 详情节 | 对 AITER 的相对性能:几何平均 | 比 AITER 快的形状数 n/N(N = 该行测的形状总数) | 对 AITER 的相对性能:最好(形状) | 对 AITER 的相对性能:中位 | 对 AITER 的相对性能:最差(形状) | 对 FlyDSL 的相对性能:几何平均 | 比 FlyDSL 快的形状数 n/N(N = 该行测的形状总数) | 对 FlyDSL 的相对性能:最好(形状) | 对 FlyDSL 的相对性能:中位 | 对 FlyDSL 的相对性能:最差(形状) | roofline 利用率:中位 / 最高(有效行数/总行数) | 备注 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Attention | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V) | §3.1 | AITER 91% [慢 9%] | 2/15 | 154% [快 54%](B=1 S=1024) | 86% [慢 14%] | 83% [慢 17%](B=1 S=4096) | FlyDSL 91% [慢 9%] | 1/15 | 114% [快 14%](B=1 S=1024) | 89% [慢 11%] | 85% [慢 15%](B=1 S=4096) | 53% / 62% (15/15 行有效) |  |
-| Attention | `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | §3.2 | AITER 85% [慢 15%] | 2/15 | 134% [快 34%](B=1 S=1024) | 80% [慢 20%] | 76% [慢 24%](B=1 S=4096) | FlyDSL 84% [慢 16%] | 0/15 | 99% [慢 1%](B=1 S=1024) | 82% [慢 18%] | 78% [慢 22%](B=1 S=4096) | 50% / 58% (15/15 行有效) | 参考非分页 |
+| Attention | `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | §3.2 | AITER 86% [慢 14%] | 2/15 | 141% [快 41%](B=1 S=1024) | 81% [慢 19%] | 77% [慢 23%](B=1 S=4096) | FlyDSL 85% [慢 15%] | 1/15 | 104% [快 4%](B=1 S=1024) | 82% [慢 18%] | 79% [慢 21%](B=1 S=4096) | 51% / 58% (15/15 行有效) | 参考非分页 |
 | Attention | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K/V per-tensor scale) | §3.3 | AITER 85% [慢 15%] | 2/15 | 150% [快 50%](B=1 S=1024) | 79% [慢 21%] | 77% [慢 23%](B=2 S=16384) | FlyDSL 92% [慢 8%] | 1/15 | 134% [快 34%](B=1 S=2048) | 89% [慢 11%] | 87% [慢 13%](B=2 S=8192) | 37% / 46% (15/15 行有效) | 参考非分页 |
 | Attention | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K per-token scale) | §3.4 | AITER 58% [慢 42%] | 0/15 | 87% [慢 13%](B=1 S=1024) | 55% [慢 45%] | 52% [慢 48%](B=1 S=4096) | FlyDSL 62% [慢 38%] | 0/15 | 85% [慢 15%](B=1 S=2048) | 62% [慢 38%] | 57% [慢 43%](B=1 S=1024) | 26% / 32% (15/15 行有效) | 对 per-tensor 参考,类比 |
 | Attention | `attention_with_kvcache_blocksparse_prefill_fp8`(fp8,prefill 阶段,块稀疏) | §3.5 | AITER - | - | - | - | - | FlyDSL - | - | - | - | - | 36% / 42% (12/12 行有效) | 无对应 |
@@ -155,10 +155,10 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 | iHC | `fuse_ihc_post` | §6 | AITER 98% [慢 2%] | 1/6 | 105% [快 5%](B=128 hc=4 H=4096) | 98% [慢 2%] | 94% [慢 6%](B=4096 hc=4 H=4096) | FlyDSL - | - | - | - | - | 99% / 102% (4/6 行有效);含无效行的中位 96%(含延迟受限/小工作集行,仅供参考) | 接口不同,类比 |
 | iHC | `fuse_ihc_head` | §6 | AITER 124% [快 24%] | 6/6 | 153% [快 53%](B=4096 hc=4 H=4096) | 123% [快 23%] | 107% [快 7%](B=1 hc=4 H=4096) | FlyDSL - | - | - | - | - | 58% / 59% (3/6 行有效);含无效行的中位 55%(含延迟受限/小工作集行,仅供参考) | 接口不同,类比 |
 | iHC | `fuse_ihc_post_pre` | §6 | AITER 101% [快 1%] | 3/6 | 135% [快 35%](B=1 hc=4 H=4096) | 99% [慢 1%] | 84% [慢 16%](B=4096 hc=4 H=6144) | FlyDSL - | - | - | - | - | 64% / 70% (4/6 行有效);含无效行的中位 61%(含延迟受限/小工作集行,仅供参考) | 接口不同,类比 |
-| RoPE | `rope_norm_store_kv` 默认(clear_tail=True) | §7 | AITER 199% [快 99%] | 6/8 | 372% [快 272%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 198% [快 98%] | 87% [慢 13%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | FlyDSL 166% [快 66%] | 6/8 | 348% [快 248%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 198% [快 98%] | 58% [慢 42%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 103% / 103% (2/8 行有效);含无效行的中位 44%(含延迟受限/小工作集行,仅供参考) | FlyDSL 仅 rope(对 policy 0) |
-| RoPE | `rope_norm_store_kv` clear_tail=False | §7 | AITER 244% [快 144%] | 8/8 | 370% [快 270%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 234% [快 134%] | 161% [快 61%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | FlyDSL 208% [快 108%] | 8/8 | 346% [快 246%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 204% [快 104%] | 121% [快 21%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 102% / 103% (2/8 行有效);含无效行的中位 58%(含延迟受限/小工作集行,仅供参考) | 前提:无人读 KV 尾部 |
-| RoPE | `rope_norm_store_kv_fp8` 默认 | §7 | AITER 184% [快 84%] | 8/8 | 335% [快 235%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 152% [快 52%] | 104% [快 4%](decode req=64 ctx=2048 rows=64 nq/nkv=64/8) | FlyDSL - | - | - | - | - | 70% / 71% (2/8 行有效);含无效行的中位 23%(含延迟受限/小工作集行,仅供参考) |  |
-| RoPE | `rope_norm_store_kv_fp8` clear_tail=False | §7 | AITER 209% [快 109%] | 8/8 | 333% [快 233%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 179% [快 79%] | 146% [快 46%](decode req=64 ctx=2048 rows=64 nq/nkv=64/8) | FlyDSL - | - | - | - | - | 69% / 70% (2/8 行有效);含无效行的中位 30%(含延迟受限/小工作集行,仅供参考) | 前提:无人读 KV 尾部 |
+| RoPE | `rope_norm_store_kv` 默认(clear_tail=True) | §7 | AITER 217% [快 117%] | 8/8 | 386% [快 286%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 208% [快 108%] | 101% [快 1%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | FlyDSL 181% [快 81%] | 6/8 | 358% [快 258%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 210% [快 110%] | 67% [慢 33%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 107% / 107% (2/8 行有效);含无效行的中位 47%(含延迟受限/小工作集行,仅供参考) | FlyDSL 仅 rope(对 policy 0) |
+| RoPE | `rope_norm_store_kv` clear_tail=False | §7 | AITER 259% [快 159%] | 8/8 | 384% [快 284%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 256% [快 156%] | 170% [快 70%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | FlyDSL 217% [快 117%] | 8/8 | 357% [快 257%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 219% [快 119%] | 127% [快 27%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 107% / 107% (2/8 行有效);含无效行的中位 63%(含延迟受限/小工作集行,仅供参考) | 前提:无人读 KV 尾部 |
+| RoPE | `rope_norm_store_kv_fp8` 默认 | §7 | AITER 189% [快 89%] | 8/8 | 338% [快 238%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 154% [快 54%] | 114% [快 14%](decode req=64 ctx=2048 rows=64 nq/nkv=64/8) | FlyDSL - | - | - | - | - | 70% / 71% (2/8 行有效);含无效行的中位 25%(含延迟受限/小工作集行,仅供参考) |  |
+| RoPE | `rope_norm_store_kv_fp8` clear_tail=False | §7 | AITER 210% [快 110%] | 8/8 | 338% [快 238%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 180% [快 80%] | 148% [快 48%](decode req=64 ctx=2048 rows=64 nq/nkv=64/8) | FlyDSL - | - | - | - | - | 70% / 70% (2/8 行有效);含无效行的中位 30%(含延迟受限/小工作集行,仅供参考) | 前提:无人读 KV 尾部 |
 | 激活 | `act_mul_and_quant` | §8 | AITER 100% [持平] | 2/4 | 102% [快 2%](rows=4096 inter=4608) | 100% [持平] | 96% [慢 4%](rows=32768 inter=4608) | FlyDSL - | - | - | - | - | 103% / 103% (1/4 行有效);含无效行的中位 57%(含延迟受限/小工作集行,仅供参考) | 同约定 |
 | 激活 | `act_mul_and_quant`(对 per-128 动态量化) | §8 | AITER 150% [快 50%] | 4/4 | 155% [快 55%](rows=32768 inter=4608) | 151% [快 51%] | 142% [快 42%](rows=1 inter=4608) | FlyDSL - | - | - | - | - | 103% / 103% (1/4 行有效);含无效行的中位 57%(含延迟受限/小工作集行,仅供参考) | 约定不同(AITER 做 per-128 动态量化) |
 | 激活 | `masked_act_mul_and_quant`(对 AITER 稠密) | §8 | AITER 104% [快 4%] | 3/3 | 105% [快 5%](E=32 cap=1024 inter=4096 valid=32768 (full)) | 105% [快 5%] | 104% [快 4%](E=32 cap=336 inter=2048 valid=10752 (full)) | FlyDSL - | - | - | - | - | 113% / 113% (1/3 行有效);含无效行的中位 106%(含延迟受限/小工作集行,仅供参考) | AITER 无 mask |
@@ -166,8 +166,8 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 | 激活 | `masked_act_mul_and_blockwise_quant` | §8 | AITER 101% [快 1%] | 1/3 | 108% [快 8%](E=32 cap=1024 inter=4096 valid=32768 (full)) | 98% [慢 2%] | 97% [慢 3%](E=32 cap=336 inter=2048 valid=10752 (full)) | FlyDSL - | - | - | - | - | 103% / 103% (1/3 行有效);含无效行的中位 98%(含延迟受限/小工作集行,仅供参考) |  |
 | 激活 | `scaled_fp8_quant`(对 static) | §8 | AITER 103% [快 3%] | 4/5 | 106% [快 6%](rows=65536 H=7168) | 104% [快 4%] | 100% [持平](rows=16384 H=4096) | FlyDSL - | - | - | - | - | 114% / 126% (2/5 行有效);含无效行的中位 102%(含延迟受限/小工作集行,仅供参考) | 逐位一致 |
 | 激活 | `scaled_fp8_quant`(对 dynamic) | §8 | AITER 439% [快 339%] | 5/5 | 794% [快 694%](rows=16384 H=4096) | 421% [快 321%] | 300% [快 200%](rows=1 H=7168) | FlyDSL - | - | - | - | - | 114% / 126% (2/5 行有效);含无效行的中位 102%(含延迟受限/小工作集行,仅供参考) | 约定不同(AITER 动态 scale) |
-| 归一化 | `fused_rmsnorm_with_scale`(对 bf16 输出) | §9 | AITER 170% [快 70%] | 12/12 | 237% [快 137%](H=7168 T=64) | 159% [快 59%] | 139% [快 39%](H=7168 T=65536) | FlyDSL 113% [快 13%] | 9/12 | 134% [快 34%](H=4096 T=65536) | 114% [快 14%] | 92% [慢 8%](H=4096 T=1) | 102% / 104% (3/12 行有效);含无效行的中位 51%(含延迟受限/小工作集行,仅供参考) | 输出类型不同(我们 fp8,字节更少) |
-| 归一化 | `fused_rmsnorm_with_scale`(对动态量化) | §9 | AITER 268% [快 168%] | 12/12 | 432% [快 332%](H=7168 T=64) | 251% [快 151%] | 191% [快 91%](H=7168 T=4096) | FlyDSL - | - | - | - | - | 102% / 104% (3/12 行有效);含无效行的中位 51%(含延迟受限/小工作集行,仅供参考) | 约定不同(AITER 动态量化) |
+| 归一化 | `fused_rmsnorm_with_scale`(对 bf16 输出) | §9 | AITER 180% [快 80%] | 12/12 | 242% [快 142%](H=7168 T=64) | 170% [快 70%] | 142% [快 42%](H=7168 T=65536) | FlyDSL 120% [快 20%] | 10/12 | 182% [快 82%](H=4096 T=4096) | 119% [快 19%] | 92% [慢 8%](H=4096 T=1) | 104% / 105% (3/12 行有效);含无效行的中位 55%(含延迟受限/小工作集行,仅供参考) | 输出类型不同(我们 fp8,字节更少) |
+| 归一化 | `fused_rmsnorm_with_scale`(对动态量化) | §9 | AITER 283% [快 183%] | 12/12 | 440% [快 340%](H=7168 T=64) | 298% [快 198%] | 196% [快 96%](H=7168 T=65536) | FlyDSL - | - | - | - | - | 104% / 105% (3/12 行有效);含无效行的中位 55%(含延迟受限/小工作集行,仅供参考) | 约定不同(AITER 动态量化) |
 | TopK | `topk`(对 `top_k_per_row_prefill`) | §10 | AITER 72% [慢 28%] | 0/9 | 93% [慢 7%](M=64 N=65536 k=2048) | 73% [慢 27%] | 51% [慢 49%](M=1024 N=32768 k=2048) | FlyDSL - | - | - | - | - | 41% / 41% (1/9 行有效);含无效行的中位 11%(含延迟受限/小工作集行,仅供参考) | FlyDSL 无对应 |
 | TopK | `topk`(对 `topk_select`) | §10 | AITER 66% [慢 34%] | 1/9 | 136% [快 36%](M=64 N=32768 k=512) | 73% [慢 27%] | 32% [慢 68%](M=1024 N=32768 k=2048) | FlyDSL - | - | - | - | - | 41% / 41% (1/9 行有效);含无效行的中位 11%(含延迟受限/小工作集行,仅供参考) |  |
 | 采样 | `fused_sampler`(temperature,对 `random_sample`) | §11 | AITER 431% [快 331%] | 8/8 | 1181% [快 1081%](B=1 V=120832 float32) | 575% [快 475%] | 112% [快 12%](B=256 V=120832 float32) | FlyDSL - | - | - | - | - | 不给百分比(全部 8 行为小工作集/延迟受限;参考:全部行中位 13%,可能被缓存抬高或被启动开销支配) | B=1 的差距来自 AITER `random_sample` 是单 block 串行 kernel(grid=[1],51 µs),不是启动开销;B=256 持平(profiler 实测) |
@@ -196,18 +196,18 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V) | B=8 | 0/2 | 94% [慢 6%](B=8 S=1024) | 90% [慢 10%] | 0/2 | 95% [慢 5%](B=8 S=1024) | 91% [慢 9%] |
 | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V) | B=16 | 0/1 | 91% [慢 9%](B=16 S=2048) | 91% [慢 9%] | 0/1 | 90% [慢 10%](B=16 S=2048) | 90% [慢 10%] |
 | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V) | B=32 | 0/1 | 94% [慢 6%](B=32 S=1024) | 94% [慢 6%] | 0/1 | 93% [慢 7%](B=32 S=1024) | 93% [慢 7%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=1024 | 1/3 | 134% [快 34%](B=1 S=1024) | 102% [快 2%] | 0/3 | 99% [慢 1%](B=1 S=1024) | 93% [慢 7%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=2048 | 1/3 | 102% [快 2%](B=1 S=2048) | 90% [慢 10%] | 0/3 | 93% [慢 7%](B=1 S=2048) | 87% [慢 13%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=4096 | 0/3 | 81% [慢 19%](B=4 S=4096) | 79% [慢 21%] | 0/3 | 81% [慢 19%](B=4 S=4096) | 80% [慢 20%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=8192 | 0/3 | 79% [慢 21%](B=1 S=8192) | 79% [慢 21%] | 0/3 | 82% [慢 18%](B=1 S=8192) | 81% [慢 19%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=16384 | 0/2 | 78% [慢 22%](B=1 S=16384) | 78% [慢 22%] | 0/2 | 81% [慢 19%](B=1 S=16384) | 81% [慢 19%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=1024 | 1/3 | 141% [快 41%](B=1 S=1024) | 104% [快 4%] | 1/3 | 104% [快 4%](B=1 S=1024) | 94% [慢 6%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=2048 | 1/3 | 103% [快 3%](B=1 S=2048) | 91% [慢 9%] | 0/3 | 94% [慢 6%](B=1 S=2048) | 88% [慢 12%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=4096 | 0/3 | 82% [慢 18%](B=4 S=4096) | 80% [慢 20%] | 0/3 | 82% [慢 18%](B=4 S=4096) | 81% [慢 19%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=8192 | 0/3 | 80% [慢 20%](B=1 S=8192) | 79% [慢 21%] | 0/3 | 83% [慢 17%](B=2 S=8192) | 82% [慢 18%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=16384 | 0/2 | 79% [慢 21%](B=2 S=16384) | 79% [慢 21%] | 0/2 | 82% [慢 18%](B=2 S=16384) | 82% [慢 18%] |
 | `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | S=32768 | 0/1 | 78% [慢 22%](B=1 S=32768) | 78% [慢 22%] | 0/1 | 81% [慢 19%](B=1 S=32768) | 81% [慢 19%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=1 | 2/6 | 134% [快 34%](B=1 S=1024) | 89% [慢 11%] | 0/6 | 99% [慢 1%](B=1 S=1024) | 85% [慢 15%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=2 | 0/2 | 78% [慢 22%](B=2 S=8192) | 78% [慢 22%] | 0/2 | 82% [慢 18%](B=2 S=8192) | 81% [慢 19%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=4 | 0/3 | 85% [慢 15%](B=4 S=2048) | 81% [慢 19%] | 0/3 | 86% [慢 14%](B=4 S=2048) | 83% [慢 17%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=1 | 2/6 | 141% [快 41%](B=1 S=1024) | 91% [慢 9%] | 1/6 | 104% [快 4%](B=1 S=1024) | 87% [慢 13%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=2 | 0/2 | 79% [慢 21%](B=2 S=8192) | 79% [慢 21%] | 0/2 | 83% [慢 17%](B=2 S=8192) | 82% [慢 18%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=4 | 0/3 | 86% [慢 14%](B=4 S=2048) | 82% [慢 18%] | 0/3 | 87% [慢 13%](B=4 S=2048) | 84% [慢 16%] |
 | `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=8 | 0/2 | 89% [慢 11%](B=8 S=1024) | 85% [慢 15%] | 0/2 | 91% [慢 9%](B=8 S=1024) | 86% [慢 14%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=16 | 0/1 | 84% [慢 16%](B=16 S=2048) | 84% [慢 16%] | 0/1 | 83% [慢 17%](B=16 S=2048) | 83% [慢 17%] |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=32 | 0/1 | 89% [慢 11%](B=32 S=1024) | 89% [慢 11%] | 0/1 | 88% [慢 12%](B=32 S=1024) | 88% [慢 12%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=16 | 0/1 | 85% [慢 15%](B=16 S=2048) | 85% [慢 15%] | 0/1 | 84% [慢 16%](B=16 S=2048) | 84% [慢 16%] |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | B=32 | 0/1 | 90% [慢 10%](B=32 S=1024) | 90% [慢 10%] | 0/1 | 89% [慢 11%](B=32 S=1024) | 89% [慢 11%] |
 | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K/V per-tensor scale) | S=1024 | 1/3 | 150% [快 50%](B=1 S=1024) | 102% [快 2%] | 0/3 | 98% [慢 2%](B=1 S=1024) | 94% [慢 6%] |
 | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K/V per-tensor scale) | S=2048 | 1/3 | 116% [快 16%](B=1 S=2048) | 91% [慢 9%] | 1/3 | 134% [快 34%](B=1 S=2048) | 102% [快 2%] |
 | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K/V per-tensor scale) | S=4096 | 0/3 | 79% [慢 21%](B=1 S=4096) | 78% [慢 22%] | 0/3 | 88% [慢 12%](B=1 S=4096) | 88% [慢 12%] |
@@ -374,27 +374,27 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 | `fuse_ihc_post_pre` | B=16384 | 0/2 | 98% [慢 2%](B=16384 hc=4 H=4096) | 94% [慢 6%] | - | - | - |
 | `fuse_ihc_post_pre` | H=4096 | 3/4 | 135% [快 35%](B=1 hc=4 H=4096) | 109% [快 9%] | - | - | - |
 | `fuse_ihc_post_pre` | H=6144 | 0/2 | 90% [慢 10%](B=16384 hc=4 H=6144) | 87% [慢 13%] | - | - | - |
-| `rope_norm_store_kv` 默认(clear_tail=True) | req=1 | 1/1 | 160% [快 60%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | 160% [快 60%] | 1/1 | 149% [快 49%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | 149% [快 49%] |
-| `rope_norm_store_kv` 默认(clear_tail=True) | req=4 | 1/1 | 368% [快 268%](prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8) | 368% [快 268%] | 1/1 | 341% [快 241%](prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8) | 341% [快 241%] |
-| `rope_norm_store_kv` 默认(clear_tail=True) | req=8 | 3/3 | 372% [快 272%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 314% [快 214%] | 3/3 | 348% [快 248%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 292% [快 192%] |
-| `rope_norm_store_kv` 默认(clear_tail=True) | req=64 | 1/2 | 155% [快 55%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 124% [快 24%] | 1/2 | 110% [快 10%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 89% [慢 11%] |
-| `rope_norm_store_kv` 默认(clear_tail=True) | req=256 | 0/1 | 87% [慢 13%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 87% [慢 13%] | 0/1 | 58% [慢 42%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 58% [慢 42%] |
-| `rope_norm_store_kv_fp8` 默认 | req=1 | 1/1 | 155% [快 55%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | 155% [快 55%] | - | - | - |
-| `rope_norm_store_kv_fp8` 默认 | req=4 | 1/1 | 326% [快 226%](prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8) | 326% [快 226%] | - | - | - |
-| `rope_norm_store_kv_fp8` 默认 | req=8 | 3/3 | 335% [快 235%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 251% [快 151%] | - | - | - |
-| `rope_norm_store_kv_fp8` 默认 | req=64 | 2/2 | 146% [快 46%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 123% [快 23%] | - | - | - |
-| `rope_norm_store_kv_fp8` 默认 | req=256 | 1/1 | 106% [快 6%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 106% [快 6%] | - | - | - |
+| `rope_norm_store_kv` 默认(clear_tail=True) | req=1 | 1/1 | 169% [快 69%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | 169% [快 69%] | 1/1 | 163% [快 63%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | 163% [快 63%] |
+| `rope_norm_store_kv` 默认(clear_tail=True) | req=4 | 1/1 | 385% [快 285%](prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8) | 385% [快 285%] | 1/1 | 355% [快 255%](prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8) | 355% [快 255%] |
+| `rope_norm_store_kv` 默认(clear_tail=True) | req=8 | 3/3 | 386% [快 286%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 327% [快 227%] | 3/3 | 358% [快 258%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 302% [快 202%] |
+| `rope_norm_store_kv` 默认(clear_tail=True) | req=64 | 2/2 | 170% [快 70%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 147% [快 47%] | 1/2 | 120% [快 20%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 105% [快 5%] |
+| `rope_norm_store_kv` 默认(clear_tail=True) | req=256 | 1/1 | 101% [快 1%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 101% [快 1%] | 0/1 | 67% [慢 33%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 67% [慢 33%] |
+| `rope_norm_store_kv_fp8` 默认 | req=1 | 1/1 | 158% [快 58%](decode req=1 ctx=2048 rows=1 nq/nkv=64/8) | 158% [快 58%] | - | - | - |
+| `rope_norm_store_kv_fp8` 默认 | req=4 | 1/1 | 327% [快 227%](prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8) | 327% [快 227%] | - | - | - |
+| `rope_norm_store_kv_fp8` 默认 | req=8 | 3/3 | 338% [快 238%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 253% [快 153%] | - | - | - |
+| `rope_norm_store_kv_fp8` 默认 | req=64 | 2/2 | 140% [快 40%](decode req=64 ctx=2048 rows=64 nq/nkv=8/1) | 127% [快 27%] | - | - | - |
+| `rope_norm_store_kv_fp8` 默认 | req=256 | 1/1 | 121% [快 21%](decode req=256 ctx=2048 rows=256 nq/nkv=64/8) | 121% [快 21%] | - | - | - |
 | `act_mul_and_quant` | rows=1 | 0/1 | 99% [慢 1%](rows=1 inter=4608) | 99% [慢 1%] | - | - | - |
 | `act_mul_and_quant` | rows=64 | 1/1 | 102% [快 2%](rows=64 inter=4608) | 102% [快 2%] | - | - | - |
 | `act_mul_and_quant` | rows=4096 | 1/1 | 102% [快 2%](rows=4096 inter=4608) | 102% [快 2%] | - | - | - |
 | `act_mul_and_quant` | rows=32768 | 0/1 | 96% [慢 4%](rows=32768 inter=4608) | 96% [慢 4%] | - | - | - |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=1 | 3/3 | 196% [快 96%](H=7168 T=1) | 178% [快 78%] | 2/3 | 113% [快 13%](H=7168 T=1) | 102% [快 2%] |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=64 | 3/3 | 237% [快 137%](H=7168 T=64) | 221% [快 121%] | 1/3 | 112% [快 12%](H=7168 T=64) | 102% [快 2%] |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=4096 | 3/3 | 147% [快 47%](H=4096 T=4096) | 144% [快 44%] | 3/3 | 122% [快 22%](H=7168 T=4096) | 119% [快 19%] |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=65536 | 3/3 | 155% [快 55%](H=5120 T=65536) | 148% [快 48%] | 3/3 | 134% [快 34%](H=4096 T=65536) | 133% [快 33%] |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | H=4096 | 4/4 | 214% [快 114%](H=4096 T=64) | 167% [快 67%] | 2/4 | 134% [快 34%](H=4096 T=65536) | 110% [快 10%] |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | H=5120 | 4/4 | 213% [快 113%](H=5120 T=64) | 169% [快 69%] | 3/4 | 134% [快 34%](H=5120 T=65536) | 112% [快 12%] |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | H=7168 | 4/4 | 237% [快 137%](H=7168 T=64) | 175% [快 75%] | 4/4 | 130% [快 30%](H=7168 T=65536) | 119% [快 19%] |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=1 | 3/3 | 198% [快 98%](H=7168 T=1) | 179% [快 79%] | 2/3 | 114% [快 14%](H=7168 T=1) | 103% [快 3%] |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=64 | 3/3 | 242% [快 142%](H=7168 T=64) | 225% [快 125%] | 2/3 | 114% [快 14%](H=7168 T=64) | 104% [快 4%] |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=4096 | 3/3 | 222% [快 122%](H=4096 T=4096) | 172% [快 72%] | 3/3 | 182% [快 82%](H=4096 T=4096) | 142% [快 42%] |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | T=65536 | 3/3 | 158% [快 58%](H=5120 T=65536) | 151% [快 51%] | 3/3 | 136% [快 36%](H=5120 T=65536) | 135% [快 35%] |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | H=4096 | 4/4 | 222% [快 122%](H=4096 T=4096) | 186% [快 86%] | 2/4 | 182% [快 82%](H=4096 T=4096) | 122% [快 22%] |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | H=5120 | 4/4 | 216% [快 116%](H=5120 T=64) | 174% [快 74%] | 4/4 | 136% [快 36%](H=5120 T=65536) | 115% [快 15%] |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | H=7168 | 4/4 | 242% [快 142%](H=7168 T=64) | 179% [快 79%] | 4/4 | 133% [快 33%](H=7168 T=65536) | 122% [快 22%] |
 | `topk`(对 `top_k_per_row_prefill`) | M=8 | 0/1 | 81% [慢 19%](M=8 N=131072 k=2048) | 81% [慢 19%] | - | - | - |
 | `topk`(对 `top_k_per_row_prefill`) | M=64 | 0/6 | 93% [慢 7%](M=64 N=65536 k=2048) | 76% [慢 24%] | - | - | - |
 | `topk`(对 `top_k_per_row_prefill`) | M=1024 | 0/2 | 72% [慢 28%](M=1024 N=131072 k=2048) | 61% [慢 39%] | - | - | - |
@@ -429,14 +429,15 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 
 ### Attention · `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2)
 
-- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 2/15,对 FlyDSL 0/15;对参考库的相对性能几何平均 AITER 85% [慢 15%]、FlyDSL 84% [慢 16%]。相对性能最好的形状:AITER 134% [快 34%](B=1 S=1024);FlyDSL 99% [慢 1%](B=1 S=1024)。
-- 领先的形状集中在:B∈{1}(全部 {1,2,4,8,16,32});S∈{1024,2048}(全部 {1024,2048,4096,8192,16384,32768})(对 AITER);无明显集中(各形状都有领先 case)(对 FlyDSL)。
+- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 2/15,对 FlyDSL 1/15;对参考库的相对性能几何平均 AITER 86% [慢 14%]、FlyDSL 85% [慢 15%]。相对性能最好的形状:AITER 141% [快 41%](B=1 S=1024);FlyDSL 104% [快 4%](B=1 S=1024)。
+- 领先的形状集中在:B∈{1}(全部 {1,2,4,8,16,32});S∈{1024,2048}(全部 {1024,2048,4096,8192,16384,32768})(对 AITER);B∈{1}(全部 {1,2,4,8,16,32});S∈{1024}(全部 {1024,2048,4096,8192,16384,32768})(对 FlyDSL)。
 - 依赖:[`ea1eeb4`](https://github.com/zhangnju/hpc-ops/commit/ea1eeb4);FlagTree 不依赖。口径:参考非分页。
 
 | 形状 / 参数 | hpc-ops 耗时 µs | 参考库耗时 µs(所调用的函数) | 对哪个参考库 | 相对性能 X%(括号:快/慢 Y%) | roofline 利用率 | 依赖(提交 / FlagTree PR) | 注意(口径差异) |
 |---|---|---|---|---|---|---|---|
-| B=1 S=1024 | 25.4 | 34.1 (AITER flash_attn_func(非分页)) | AITER | 134% [快 34%] | 18% | ea1eeb4 |  |
-| B=1 S=2048 | 51.1 | 51.9 (AITER flash_attn_func(非分页)) | AITER | 102% [快 2%] | 37% | ea1eeb4 |  |
+| B=1 S=1024 | 24.1 | 34.1 (AITER flash_attn_func(非分页)) | AITER | 141% [快 41%] | 19% | ea1eeb4 |  |
+| B=1 S=1024 | 24.1 | 25.2 (FlyDSL flydsl_flash_attn_func) | FlyDSL | 104% [快 4%] | 19% | ea1eeb4 |  |
+| B=1 S=2048 | 50.3 | 51.9 (AITER flash_attn_func(非分页)) | AITER | 103% [快 3%] | 37% | ea1eeb4 |  |
 
 图例:每行 = 一个 hpc-ops 比参考库更快的形状(X ≥ 100.5%);形状符号见 §0 的'形状符号'表;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;roofline 带 `*` 表示小工作集/延迟受限行。
 
@@ -846,89 +847,91 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 
 ### RoPE · `rope_norm_store_kv` 默认(clear_tail=True)(§7)
 
-- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 6/8,对 FlyDSL 6/8;对参考库的相对性能几何平均 AITER 199% [快 99%]、FlyDSL 166% [快 66%]。相对性能最好的形状:AITER 372% [快 272%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8);FlyDSL 348% [快 248%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8)。
-- 领先的形状集中在:req∈{1,4,8,64}(全部 {1,4,8,64,256});rows∈{1,64,4096,16384,32768}(全部 {1,64,256,4096,16384,32768})(对 AITER);req∈{1,4,8,64}(全部 {1,4,8,64,256});rows∈{1,64,4096,16384,32768}(全部 {1,64,256,4096,16384,32768})(对 FlyDSL)。
+- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 8/8,对 FlyDSL 6/8;对参考库的相对性能几何平均 AITER 217% [快 117%]、FlyDSL 181% [快 81%]。相对性能最好的形状:AITER 386% [快 286%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8);FlyDSL 358% [快 258%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8)。
+- 领先的形状集中在:无明显集中(各形状都有领先 case)(对 AITER);req∈{1,4,8,64}(全部 {1,4,8,64,256});rows∈{1,64,4096,16384,32768}(全部 {1,64,256,4096,16384,32768})(对 FlyDSL)。
 - 依赖:[`134ffa9`](https://github.com/zhangnju/hpc-ops/commit/134ffa9)(清零 program 拆分、加载提前)。口径:FlyDSL 仅 rope(对 policy 0)。
 
 | 形状 / 参数 | hpc-ops 耗时 µs | 参考库耗时 µs(所调用的函数) | 对哪个参考库 | 相对性能 X%(括号:快/慢 Y%) | roofline 利用率 | 依赖(提交 / FlagTree PR) | 注意(口径差异) |
 |---|---|---|---|---|---|---|---|
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 112.0 | 417.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 372% [快 272%] | 103% | 134ffa9 |  |
-| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 225.8 | 831.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 368% [快 268%] | 102% | 134ffa9 |  |
-| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 24.7 | 87.5 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 355% [快 255%] | 117%* | 134ffa9 |  |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 110.4 | 384.3 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 348% [快 248%] | 105% | 134ffa9 |  |
-| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 222.7 | 759.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 341% [快 241%] | 104% | 134ffa9 |  |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 20.2 | 58.5 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 290% [快 190%] | 72%* | 134ffa9 |  |
-| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 24.5 | 60.6 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 247% [快 147%] | 118%* | 134ffa9 |  |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 20.4 | 48.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 235% [快 135%] | 71%* | 134ffa9 |  |
-| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.9 | 3.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 160% [快 60%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.2 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 155% [快 55%] | 3%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.9 | 2.8 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 149% [快 49%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.1 | 2.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 110% [快 10%] | 3%* | 134ffa9 | 延迟/启动开销主导 |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 108.1 | 417.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 386% [快 286%] | 107% | 134ffa9 |  |
+| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 216.0 | 831.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 385% [快 285%] | 107% | 134ffa9 |  |
+| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 23.7 | 87.5 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 369% [快 269%] | 122%* | 134ffa9 |  |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 107.4 | 384.3 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 358% [快 258%] | 108% | 134ffa9 |  |
+| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 214.2 | 759.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 355% [快 255%] | 108% | 134ffa9 |  |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 19.4 | 58.5 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 302% [快 202%] | 75%* | 134ffa9 |  |
+| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 23.7 | 60.6 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 256% [快 156%] | 122%* | 134ffa9 |  |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 19.5 | 48.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 246% [快 146%] | 74%* | 134ffa9 |  |
+| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.0 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 170% [快 70%] | 3%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.8 | 3.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 169% [快 69%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.7 | 2.8 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 163% [快 63%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 3.4 | 4.3 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 127% [快 27%] | 13%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.0 | 2.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 120% [快 20%] | 3%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 9.2 | 9.3 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 101% [快 1%] | 20%* | 134ffa9 | 延迟/启动开销主导 |
 
 图例:每行 = 一个 hpc-ops 比参考库更快的形状(X ≥ 100.5%);形状符号见 §0 的'形状符号'表;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;roofline 带 `*` 表示小工作集/延迟受限行。
 
 ### RoPE · `rope_norm_store_kv` clear_tail=False(§7)
 
-- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 8/8,对 FlyDSL 8/8;对参考库的相对性能几何平均 AITER 244% [快 144%]、FlyDSL 208% [快 108%]。相对性能最好的形状:AITER 370% [快 270%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8);FlyDSL 346% [快 246%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8)。
+- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 8/8,对 FlyDSL 8/8;对参考库的相对性能几何平均 AITER 259% [快 159%]、FlyDSL 217% [快 117%]。相对性能最好的形状:AITER 384% [快 284%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8);FlyDSL 357% [快 257%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8)。
 - 领先的形状集中在:无明显集中(各形状都有领先 case)(对 AITER);无明显集中(各形状都有领先 case)(对 FlyDSL)。
 - 依赖:[`134ffa9`](https://github.com/zhangnju/hpc-ops/commit/134ffa9)(`clear_tail` 参数)。口径:前提:无人读 KV 尾部。
 
 | 形状 / 参数 | hpc-ops 耗时 µs | 参考库耗时 µs(所调用的函数) | 对哪个参考库 | 相对性能 X%(括号:快/慢 Y%) | roofline 利用率 | 依赖(提交 / FlagTree PR) | 注意(口径差异) |
 |---|---|---|---|---|---|---|---|
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 112.7 | 417.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 370% [快 270%] | 103% | 134ffa9 | clear_tail=False 前提 |
-| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 226.5 | 831.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 367% [快 267%] | 102% | 134ffa9 | clear_tail=False 前提 |
-| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 24.7 | 87.5 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 355% [快 255%] | 117%* | 134ffa9 | clear_tail=False 前提 |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 111.0 | 384.3 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 346% [快 246%] | 104% | 134ffa9 |  |
-| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 222.9 | 759.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 341% [快 241%] | 104% | 134ffa9 |  |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 20.1 | 58.5 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 291% [快 191%] | 72%* | 134ffa9 |  |
-| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 24.5 | 60.6 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 247% [快 147%] | 118%* | 134ffa9 |  |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 20.3 | 48.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 237% [快 137%] | 71%* | 134ffa9 | clear_tail=False 前提 |
-| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 4.0 | 9.3 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 231% [快 131%] | 45%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 2.4 | 4.3 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 179% [快 79%] | 19%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.0 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 168% [快 68%] | 3%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
-| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 3.8 | 6.2 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 162% [快 62%] | 47%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.9 | 3.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 161% [快 61%] | 0%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
-| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.8 | 2.8 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 151% [快 51%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 2.2 | 3.1 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 138% [快 38%] | 20%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.0 | 2.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 121% [快 21%] | 3%* | 134ffa9 | 延迟/启动开销主导 |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 108.5 | 417.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 384% [快 284%] | 107% | 134ffa9 | clear_tail=False 前提 |
+| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 216.3 | 831.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 384% [快 284%] | 107% | 134ffa9 | clear_tail=False 前提 |
+| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 23.7 | 87.5 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 369% [快 269%] | 122%* | 134ffa9 | clear_tail=False 前提 |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 107.5 | 384.3 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 357% [快 257%] | 108% | 134ffa9 |  |
+| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 214.6 | 759.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 354% [快 254%] | 108% | 134ffa9 |  |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 19.2 | 58.5 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 304% [快 204%] | 75%* | 134ffa9 |  |
+| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 3.5 | 9.3 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 264% [快 164%] | 51%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 23.7 | 60.6 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 256% [快 156%] | 122%* | 134ffa9 |  |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 19.4 | 48.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 248% [快 148%] | 75%* | 134ffa9 | clear_tail=False 前提 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 2.3 | 4.3 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 191% [快 91%] | 20%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 3.4 | 6.2 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 182% [快 82%] | 53%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 1.9 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 176% [快 76%] | 3%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.8 | 3.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache)) | AITER | 170% [快 70%] | 0%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 1.7 | 2.8 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 163% [快 63%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 2.3 | 3.1 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 134% [快 34%] | 20%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 1.9 | 2.4 (flydsl fused_rope_cache (rope only, flash layout)) | FlyDSL | 127% [快 27%] | 3%* | 134ffa9 | 延迟/启动开销主导 |
 
 图例:每行 = 一个 hpc-ops 比参考库更快的形状(X ≥ 100.5%);形状符号见 §0 的'形状符号'表;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;roofline 带 `*` 表示小工作集/延迟受限行。
 
 ### RoPE · `rope_norm_store_kv_fp8` 默认(§7)
 
-- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 8/8,对 FlyDSL 0/0;对参考库的相对性能几何平均 AITER 184% [快 84%]、FlyDSL -。相对性能最好的形状:AITER 335% [快 235%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8)。
+- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 8/8,对 FlyDSL 0/0;对参考库的相对性能几何平均 AITER 189% [快 89%]、FlyDSL -。相对性能最好的形状:AITER 338% [快 238%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8)。
 - 领先的形状集中在:无明显集中(各形状都有领先 case)(对 AITER)。
 - 依赖:[`134ffa9`](https://github.com/zhangnju/hpc-ops/commit/134ffa9)。口径:同约定。
 
 | 形状 / 参数 | hpc-ops 耗时 µs | 参考库耗时 µs(所调用的函数) | 对哪个参考库 | 相对性能 X%(括号:快/慢 Y%) | roofline 利用率 | 依赖(提交 / FlagTree PR) | 注意(口径差异) |
 |---|---|---|---|---|---|---|---|
-| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 27.1 | 90.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 335% [快 235%] | 81%* | 134ffa9 |  |
-| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 248.1 | 808.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 326% [快 226%] | 71% | 134ffa9 |  |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 126.8 | 402.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 317% [快 217%] | 69% | 134ffa9 |  |
-| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 2.2 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 155% [快 55%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 34.3 | 51.2 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 149% [快 49%] | 32%* | 134ffa9 |  |
-| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.8 | 4.1 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 146% [快 46%] | 2%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 9.1 | 9.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 106% [快 6%] | 15%* | 134ffa9 | 延迟/启动开销主导 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 4.5 | 4.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 104% [快 4%] | 8%* | 134ffa9 | 延迟/启动开销主导 |
+| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 26.8 | 90.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 338% [快 238%] | 82%* | 134ffa9 |  |
+| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 247.2 | 808.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 327% [快 227%] | 71% | 134ffa9 |  |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 125.5 | 402.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 321% [快 221%] | 70% | 134ffa9 |  |
+| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 2.1 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 158% [快 58%] | 0%* | 134ffa9 | 延迟/启动开销主导 |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 34.2 | 51.2 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 150% [快 50%] | 32%* | 134ffa9 |  |
+| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.9 | 4.1 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 140% [快 40%] | 1%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 8.0 | 9.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 121% [快 21%] | 17%* | 134ffa9 | 延迟/启动开销主导 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 4.1 | 4.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 114% [快 14%] | 8%* | 134ffa9 | 延迟/启动开销主导 |
 
 图例:每行 = 一个 hpc-ops 比参考库更快的形状(X ≥ 100.5%);形状符号见 §0 的'形状符号'表;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;roofline 带 `*` 表示小工作集/延迟受限行。
 
 ### RoPE · `rope_norm_store_kv_fp8` clear_tail=False(§7)
 
-- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 8/8,对 FlyDSL 0/0;对参考库的相对性能几何平均 AITER 209% [快 109%]、FlyDSL -。相对性能最好的形状:AITER 333% [快 233%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8)。
+- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 8/8,对 FlyDSL 0/0;对参考库的相对性能几何平均 AITER 210% [快 110%]、FlyDSL -。相对性能最好的形状:AITER 338% [快 238%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8)。
 - 领先的形状集中在:无明显集中(各形状都有领先 case)(对 AITER)。
 - 依赖:[`134ffa9`](https://github.com/zhangnju/hpc-ops/commit/134ffa9)。口径:前提:无人读 KV 尾部。
 
 | 形状 / 参数 | hpc-ops 耗时 µs | 参考库耗时 µs(所调用的函数) | 对哪个参考库 | 相对性能 X%(括号:快/慢 Y%) | roofline 利用率 | 依赖(提交 / FlagTree PR) | 注意(口径差异) |
 |---|---|---|---|---|---|---|---|
-| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 27.2 | 90.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 333% [快 233%] | 80%* | 134ffa9 | clear_tail=False 前提 |
-| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 250.4 | 808.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 323% [快 223%] | 70% | 134ffa9 | clear_tail=False 前提 |
-| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 127.6 | 402.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 315% [快 215%] | 69% | 134ffa9 | clear_tail=False 前提 |
-| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 4.8 | 9.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 201% [快 101%] | 28%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
-| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 2.2 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 157% [快 57%] | 0%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.6 | 4.1 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 155% [快 55%] | 2%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 | 26.9 | 90.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 338% [快 238%] | 81%* | 134ffa9 | clear_tail=False 前提 |
+| prefill req=4 newtok=8192 rows=32768 nq/nkv=64/8 | 249.2 | 808.0 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 324% [快 224%] | 70% | 134ffa9 | clear_tail=False 前提 |
+| prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 | 126.4 | 402.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 319% [快 219%] | 69% | 134ffa9 | clear_tail=False 前提 |
+| decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | 4.8 | 9.7 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 202% [快 102%] | 29%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | 2.2 | 3.4 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 158% [快 58%] | 0%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | 2.6 | 4.1 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 156% [快 56%] | 2%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
 | prefill req=8 newtok=2048 rows=16384 nq/nkv=8/1 | 34.1 | 51.2 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 150% [快 50%] | 32%* | 134ffa9 | clear_tail=False 前提 |
-| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 3.2 | 4.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 146% [快 46%] | 11%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
+| decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | 3.1 | 4.6 (aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache)) | AITER | 148% [快 48%] | 11%* | 134ffa9 | 延迟/启动开销主导、clear_tail=False 前提 |
 
 图例:每行 = 一个 hpc-ops 比参考库更快的形状(X ≥ 100.5%);形状符号见 §0 的'形状符号'表;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;roofline 带 `*` 表示小工作集/延迟受限行。
 
@@ -1033,56 +1036,57 @@ X 只有在'同输入、同语义、同精度'时才是严格的同约定比较�
 
 ### 归一化 · `fused_rmsnorm_with_scale`(对 bf16 输出)(§9)
 
-- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 12/12,对 FlyDSL 9/12;对参考库的相对性能几何平均 AITER 170% [快 70%]、FlyDSL 113% [快 13%]。相对性能最好的形状:AITER 237% [快 137%](H=7168 T=64);FlyDSL 134% [快 34%](H=4096 T=65536)。
+- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 12/12,对 FlyDSL 10/12;对参考库的相对性能几何平均 AITER 180% [快 80%]、FlyDSL 120% [快 20%]。相对性能最好的形状:AITER 242% [快 142%](H=7168 T=64);FlyDSL 182% [快 82%](H=4096 T=4096)。
 - 领先的形状集中在:无明显集中(各形状都有领先 case)(对 AITER);无明显集中(各形状都有领先 case)(对 FlyDSL)。
 - 依赖:[`6c50159`](https://github.com/zhangnju/hpc-ops/commit/6c50159)(仅 H=5120 拆分)。口径:输出类型不同(我们 fp8,字节更少)。
 
 | 形状 / 参数 | hpc-ops 耗时 µs | 参考库耗时 µs(所调用的函数) | 对哪个参考库 | 相对性能 X%(括号:快/慢 Y%) | roofline 利用率 | 依赖(提交 / FlagTree PR) | 注意(口径差异) |
 |---|---|---|---|---|---|---|---|
-| H=7168 T=64 | 2.1 | 5.1 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 237% [快 137%] | 11%* | 6c50159 | 延迟/启动开销主导 |
-| H=4096 T=64 | 1.9 | 4.1 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 214% [快 114%] | 7%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=64 | 2.1 | 4.5 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 213% [快 113%] | 8%* | 6c50159 | 延迟/启动开销主导 |
-| H=7168 T=1 | 1.8 | 3.6 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 196% [快 96%] | 0%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=1 | 1.8 | 3.2 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 176% [快 76%] | 0%* | 6c50159 | 延迟/启动开销主导 |
-| H=4096 T=1 | 1.7 | 2.8 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 163% [快 63%] | 0%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=65536 | 169.4 | 263.4 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 155% [快 55%] | 102% | 6c50159 |  |
-| H=4096 T=65536 | 133.2 | 201.9 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 152% [快 52%] | 104% | 6c50159 |  |
-| H=4096 T=4096 | 9.3 | 13.7 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 147% [快 47%] | 94%* | 6c50159 | 延迟/启动开销主导 |
-| H=7168 T=4096 | 14.9 | 21.6 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 144% [快 44%] | 102%* | 6c50159 |  |
-| H=5120 T=4096 | 11.9 | 16.6 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 140% [快 40%] | 91%* | 6c50159 |  |
-| H=7168 T=65536 | 247.9 | 343.5 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 139% [快 39%] | 98% | 6c50159 |  |
-| H=4096 T=65536 | 133.2 | 178.4 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 134% [快 34%] | 104% | 6c50159 |  |
-| H=5120 T=65536 | 169.4 | 226.7 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 134% [快 34%] | 102% | 6c50159 |  |
-| H=7168 T=65536 | 247.9 | 322.0 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 130% [快 30%] | 98% | 6c50159 |  |
-| H=7168 T=4096 | 14.9 | 18.2 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 122% [快 22%] | 102%* | 6c50159 |  |
-| H=4096 T=4096 | 9.3 | 11.2 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 121% [快 21%] | 94%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=4096 | 11.9 | 13.6 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 115% [快 15%] | 91%* | 6c50159 |  |
-| H=7168 T=1 | 1.8 | 2.1 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 113% [快 13%] | 0%* | 6c50159 | 延迟/启动开销主导 |
-| H=7168 T=64 | 2.1 | 2.4 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 112% [快 12%] | 11%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=1 | 1.8 | 1.8 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 103% [快 3%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=7168 T=64 | 2.1 | 5.1 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 242% [快 142%] | 11%* | 6c50159 | 延迟/启动开销主导 |
+| H=4096 T=4096 | 6.2 | 13.7 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 222% [快 122%] | 141%* | 6c50159 | 延迟/启动开销主导 |
+| H=4096 T=64 | 1.9 | 4.1 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 218% [快 118%] | 7%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=64 | 2.1 | 4.5 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 216% [快 116%] | 8%* | 6c50159 | 延迟/启动开销主导 |
+| H=7168 T=1 | 1.8 | 3.6 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 198% [快 98%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=4096 T=4096 | 6.2 | 11.2 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 182% [快 82%] | 141%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=1 | 1.8 | 3.2 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 178% [快 78%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=4096 T=1 | 1.7 | 2.8 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 162% [快 62%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=65536 | 166.4 | 263.4 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 158% [快 58%] | 104% | 6c50159 |  |
+| H=4096 T=65536 | 131.7 | 201.9 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 153% [快 53%] | 105% | 6c50159 |  |
+| H=7168 T=4096 | 14.3 | 21.6 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 151% [快 51%] | 107%* | 6c50159 |  |
+| H=5120 T=4096 | 11.0 | 16.6 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 151% [快 51%] | 99%* | 6c50159 |  |
+| H=7168 T=65536 | 242.4 | 343.5 (aiter rmsnorm2d_fwd_opus (bf16 out)) | AITER | 142% [快 42%] | 100% | 6c50159 |  |
+| H=5120 T=65536 | 166.4 | 226.7 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 136% [快 36%] | 104% | 6c50159 |  |
+| H=4096 T=65536 | 131.7 | 178.4 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 136% [快 36%] | 105% | 6c50159 |  |
+| H=7168 T=65536 | 242.4 | 322.0 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 133% [快 33%] | 100% | 6c50159 |  |
+| H=7168 T=4096 | 14.3 | 18.2 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 128% [快 28%] | 107%* | 6c50159 |  |
+| H=5120 T=4096 | 11.0 | 13.6 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 124% [快 24%] | 99%* | 6c50159 |  |
+| H=7168 T=1 | 1.8 | 2.1 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 114% [快 14%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=7168 T=64 | 2.1 | 2.4 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 114% [快 14%] | 11%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=1 | 1.8 | 1.8 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 104% [快 4%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=64 | 2.1 | 2.1 (flydsl rmsnorm_fwd (bf16 out)) | FlyDSL | 101% [快 1%] | 8%* | 6c50159 | 延迟/启动开销主导 |
 
 图例:每行 = 一个 hpc-ops 比参考库更快的形状(X ≥ 100.5%);形状符号见 §0 的'形状符号'表;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;roofline 带 `*` 表示小工作集/延迟受限行。
 
 ### 归一化 · `fused_rmsnorm_with_scale`(对动态量化)(§9)
 
-- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 12/12,对 FlyDSL 0/0;对参考库的相对性能几何平均 AITER 268% [快 168%]、FlyDSL -。相对性能最好的形状:AITER 432% [快 332%](H=7168 T=64)。
+- 比参考库快的形状数 n/N(N = 该算子测的形状总数):对 AITER 12/12,对 FlyDSL 0/0;对参考库的相对性能几何平均 AITER 283% [快 183%]、FlyDSL -。相对性能最好的形状:AITER 440% [快 340%](H=7168 T=64)。
 - 领先的形状集中在:无明显集中(各形状都有领先 case)(对 AITER)。
 - 依赖:[`6c50159`](https://github.com/zhangnju/hpc-ops/commit/6c50159)。口径:约定不同(AITER 动态量化)。
 
 | 形状 / 参数 | hpc-ops 耗时 µs | 参考库耗时 µs(所调用的函数) | 对哪个参考库 | 相对性能 X%(括号:快/慢 Y%) | roofline 利用率 | 依赖(提交 / FlagTree PR) | 注意(口径差异) |
 |---|---|---|---|---|---|---|---|
-| H=7168 T=64 | 2.1 | 9.2 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 432% [快 332%] | 11%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=64 | 2.1 | 8.0 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 380% [快 280%] | 8%* | 6c50159 | 延迟/启动开销主导 |
-| H=4096 T=64 | 1.9 | 6.8 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 361% [快 261%] | 7%* | 6c50159 | 延迟/启动开销主导 |
-| H=7168 T=1 | 1.8 | 6.5 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 359% [快 259%] | 0%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=1 | 1.8 | 5.6 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 314% [快 214%] | 0%* | 6c50159 | 延迟/启动开销主导 |
-| H=4096 T=1 | 1.7 | 4.9 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 281% [快 181%] | 0%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=65536 | 169.4 | 375.2 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 221% [快 121%] | 102% | 6c50159 |  |
-| H=4096 T=65536 | 133.2 | 294.1 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 221% [快 121%] | 104% | 6c50159 |  |
-| H=4096 T=4096 | 9.3 | 19.4 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 210% [快 110%] | 94%* | 6c50159 | 延迟/启动开销主导 |
-| H=5120 T=4096 | 11.9 | 23.1 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 194% [快 94%] | 91%* | 6c50159 |  |
-| H=7168 T=65536 | 247.9 | 475.5 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 192% [快 92%] | 98% | 6c50159 |  |
-| H=7168 T=4096 | 14.9 | 28.5 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 191% [快 91%] | 102%* | 6c50159 |  |
+| H=7168 T=64 | 2.1 | 9.2 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 440% [快 340%] | 11%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=64 | 2.1 | 8.0 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 385% [快 285%] | 8%* | 6c50159 | 延迟/启动开销主导 |
+| H=4096 T=64 | 1.9 | 6.8 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 369% [快 269%] | 7%* | 6c50159 | 延迟/启动开销主导 |
+| H=7168 T=1 | 1.8 | 6.5 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 362% [快 262%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=1 | 1.8 | 5.6 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 316% [快 216%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=4096 T=4096 | 6.2 | 19.4 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 316% [快 216%] | 141%* | 6c50159 | 延迟/启动开销主导 |
+| H=4096 T=1 | 1.7 | 4.9 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 280% [快 180%] | 0%* | 6c50159 | 延迟/启动开销主导 |
+| H=5120 T=65536 | 166.4 | 375.2 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 226% [快 126%] | 104% | 6c50159 |  |
+| H=4096 T=65536 | 131.7 | 294.1 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 223% [快 123%] | 105% | 6c50159 |  |
+| H=5120 T=4096 | 11.0 | 23.1 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 209% [快 109%] | 99%* | 6c50159 |  |
+| H=7168 T=4096 | 14.3 | 28.5 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 200% [快 100%] | 107%* | 6c50159 |  |
+| H=7168 T=65536 | 242.4 | 475.5 (aiter rmsnorm2d_fwd_with_dynamicquant_opus) | AITER | 196% [快 96%] | 100% | 6c50159 |  |
 
 图例:每行 = 一个 hpc-ops 比参考库更快的形状(X ≥ 100.5%);形状符号见 §0 的'形状符号'表;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;roofline 带 `*` 表示小工作集/延迟受限行。
 
@@ -1269,30 +1273,30 @@ roofline(计算受限,实测 1840 TFLOPS):TFLOPS 中位 981、最高 1147;占峰
 
 | 对比对象(参考库的哪个算子) | 形状数 n | 对该参考的相对性能:几何平均 | 对该参考的相对性能:最好 / 中位 / 最差 |
 |---|---|---|---|
-| AITER | 15 | 85% [慢 15%] | 134% [快 34%] / 80% [慢 20%] / 76% [慢 24%] (n=15) |
-| FlyDSL | 15 | 84% [慢 16%] | 99% [慢 1%] / 82% [慢 18%] / 78% [慢 22%] (n=15) |
+| AITER | 15 | 86% [慢 14%] | 141% [快 41%] / 81% [慢 19%] / 77% [慢 23%] (n=15) |
+| FlyDSL | 15 | 85% [慢 15%] | 104% [快 4%] / 82% [慢 18%] / 79% [慢 21%] (n=15) |
 
 图例:每行 = hpc-ops 算子与一个参考算子的对比;n = 参与统计的形状数(该算子在本节测的、对这个参考有数据的形状个数);几何平均、最好、中位、最差都是这 n 个形状上的相对性能;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**。
 
-roofline(计算受限,实测 1840 TFLOPS):TFLOPS 中位 919、最高 1060;占峰值 50% / 58% (15/15 行有效)。
+roofline(计算受限,实测 1840 TFLOPS):TFLOPS 中位 930、最高 1060;占峰值 51% / 58% (15/15 行有效)。
 
 | 形状(B=批大小, S=序列长度) | hpc-ops 耗时 µs | AITER 耗时 µs | FlyDSL 耗时 µs | 对 AITER 的相对性能 X | 对 FlyDSL 的相对性能 X | 有效算力 TFLOPS | 占本机实测 1840 TFLOPS 上限 |
 |---|---|---|---|---|---|---|---|
-| B=1 S=1024 | 25.4 | 34.1 | 25.2 | 134% [快 34%] | 99% [慢 1%] | 338 | 18.4% |
-| B=8 S=1024 | 102.2 | 91.3 | 92.8 | 89% [慢 11%] | 91% [慢 9%] | 673 | 36.6% |
-| B=32 S=1024 | 423.3 | 377.1 | 372.2 | 89% [慢 11%] | 88% [慢 12%] | 649 | 35.3% |
-| B=1 S=2048 | 51.1 | 51.9 | 47.4 | 102% [快 2%] | 93% [慢 7%] | 673 | 36.6% |
-| B=4 S=2048 | 162.8 | 138.6 | 140.8 | 85% [慢 15%] | 86% [慢 14%] | 844 | 45.9% |
-| B=16 S=2048 | 684.8 | 575.9 | 570.8 | 84% [慢 16%] | 83% [慢 17%] | 803 | 43.6% |
-| B=1 S=4096 | 155.3 | 117.6 | 121.2 | 76% [慢 24%] | 78% [慢 22%] | 885 | 48.1% |
-| B=4 S=4096 | 592.0 | 480.8 | 479.9 | 81% [慢 19%] | 81% [慢 19%] | 929 | 50.5% |
-| B=8 S=4096 | 1196 | 959.2 | 965.1 | 80% [慢 20%] | 81% [慢 19%] | 919 | 50.0% |
-| B=1 S=8192 | 542.3 | 430.3 | 442.3 | 79% [慢 21%] | 82% [慢 18%] | 1014 | 55.1% |
-| B=2 S=8192 | 1098 | 859.5 | 895.0 | 78% [慢 22%] | 82% [慢 18%] | 1001 | 54.4% |
-| B=4 S=8192 | 2202 | 1719 | 1785 | 78% [慢 22%] | 81% [慢 19%] | 999 | 54.3% |
-| B=1 S=16384 | 2103 | 1651 | 1713 | 78% [慢 22%] | 81% [慢 19%] | 1046 | 56.8% |
-| B=2 S=16384 | 4235 | 3297 | 3425 | 78% [慢 22%] | 81% [慢 19%] | 1039 | 56.4% |
-| B=1 S=32768 | 8297 | 6474 | 6715 | 78% [慢 22%] | 81% [慢 19%] | 1060 | 57.6% |
+| B=1 S=1024 | 24.1 | 34.1 | 25.2 | 141% [快 41%] | 104% [快 4%] | 356 | 19.3% |
+| B=8 S=1024 | 102.1 | 91.3 | 92.8 | 89% [慢 11%] | 91% [慢 9%] | 673 | 36.6% |
+| B=32 S=1024 | 420.1 | 377.1 | 372.2 | 90% [慢 10%] | 89% [慢 11%] | 654 | 35.6% |
+| B=1 S=2048 | 50.3 | 51.9 | 47.4 | 103% [快 3%] | 94% [慢 6%] | 683 | 37.1% |
+| B=4 S=2048 | 162.1 | 138.6 | 140.8 | 86% [慢 14%] | 87% [慢 13%] | 848 | 46.1% |
+| B=16 S=2048 | 680.4 | 575.9 | 570.8 | 85% [慢 15%] | 84% [慢 16%] | 808 | 43.9% |
+| B=1 S=4096 | 152.9 | 117.6 | 121.2 | 77% [慢 23%] | 79% [慢 21%] | 899 | 48.9% |
+| B=4 S=4096 | 583.5 | 480.8 | 479.9 | 82% [慢 18%] | 82% [慢 18%] | 942 | 51.2% |
+| B=8 S=4096 | 1183 | 959.2 | 965.1 | 81% [慢 19%] | 82% [慢 18%] | 930 | 50.5% |
+| B=1 S=8192 | 540.3 | 430.3 | 442.3 | 80% [慢 20%] | 82% [慢 18%] | 1018 | 55.3% |
+| B=2 S=8192 | 1084 | 859.5 | 895.0 | 79% [慢 21%] | 83% [慢 17%] | 1014 | 55.1% |
+| B=4 S=8192 | 2188 | 1719 | 1785 | 79% [慢 21%] | 82% [慢 18%] | 1005 | 54.6% |
+| B=1 S=16384 | 2093 | 1651 | 1713 | 79% [慢 21%] | 82% [慢 18%] | 1051 | 57.1% |
+| B=2 S=16384 | 4174 | 3297 | 3425 | 79% [慢 21%] | 82% [慢 18%] | 1054 | 57.3% |
+| B=1 S=32768 | 8295 | 6474 | 6715 | 78% [慢 22%] | 81% [慢 19%] | 1060 | 57.6% |
 
 图例:每行 = 一个形状;`B=1 S=1024` = 批大小 B 为 1 条序列、每条序列长 S 为 1024 个 token(整条 prompt 一次处理),HQ=32、HKV=4、D=128 固定;三列耗时是**单次调用这个 attention 算子**的 GPU 时间(随机输入,不含模型其他层,不是整个模型 prefill 的耗时);相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**;有效算力 = 因果 attention 的 FLOP 数 ÷ 耗时;最后一列是它占本机实测 MFMA 上限的比例。
 
@@ -1899,23 +1903,23 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 
 | hpc-ops 的变体 | 对比对象(参考库的哪个算子) | 形状数 n | 对该参考的相对性能:几何平均 | 对该参考的相对性能:最好 / 中位 / 最差 | 最差的形状 | 最好的形状 |
 |---|---|---|---|---|---|---|
-| `rope_norm_store_kv (rope only, policy 0)` | flydsl fused_rope_cache (rope only, flash layout) | 8 | 166% [快 66%] | 348% [快 248%] / 198% [快 98%] / 58% [慢 42%] | decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
-| `rope_norm_store_kv (norm->rope, policy 2)` | aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache) | 8 | 199% [快 99%] | 372% [快 272%] / 198% [快 98%] / 87% [慢 13%] | decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
-| `rope_norm_store_kv (rope only, policy 0, clear_tail=False)` | flydsl fused_rope_cache (rope only, flash layout) | 8 | 208% [快 108%] | 346% [快 246%] / 204% [快 104%] / 121% [快 21%] | decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
-| `rope_norm_store_kv (norm->rope, policy 2, clear_tail=False)` | aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache) | 8 | 244% [快 144%] | 370% [快 270%] / 234% [快 134%] / 161% [快 61%] | decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
-| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8)` | aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache) | 8 | 184% [快 84%] | 335% [快 235%] / 152% [快 52%] / 104% [快 4%] | decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 |
-| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8, clear_tail=False)` | aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache) | 8 | 209% [快 109%] | 333% [快 233%] / 179% [快 79%] / 146% [快 46%] | decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 |
+| `rope_norm_store_kv (rope only, policy 0)` | flydsl fused_rope_cache (rope only, flash layout) | 8 | 181% [快 81%] | 358% [快 258%] / 210% [快 110%] / 67% [慢 33%] | decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
+| `rope_norm_store_kv (norm->rope, policy 2)` | aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache) | 8 | 217% [快 117%] | 386% [快 286%] / 208% [快 108%] / 101% [快 1%] | decode req=256 ctx=2048 rows=256 nq/nkv=64/8 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
+| `rope_norm_store_kv (rope only, policy 0, clear_tail=False)` | flydsl fused_rope_cache (rope only, flash layout) | 8 | 217% [快 117%] | 357% [快 257%] / 219% [快 119%] / 127% [快 27%] | decode req=64 ctx=2048 rows=64 nq/nkv=8/1 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
+| `rope_norm_store_kv (norm->rope, policy 2, clear_tail=False)` | aiter fused_qk_norm_rope_cache_quant_shuffle (bf16 cache) | 8 | 259% [快 159%] | 384% [快 284%] / 256% [快 156%] / 170% [快 70%] | decode req=1 ctx=2048 rows=1 nq/nkv=64/8 | prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8 |
+| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8)` | aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache) | 8 | 189% [快 89%] | 338% [快 238%] / 154% [快 54%] / 114% [快 14%] | decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 |
+| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8, clear_tail=False)` | aiter fused_qk_norm_rope_cache_quant_shuffle (fp8 cache) | 8 | 210% [快 110%] | 338% [快 238%] / 180% [快 80%] / 148% [快 48%] | decode req=64 ctx=2048 rows=64 nq/nkv=64/8 | prefill req=8 newtok=512 rows=4096 nq/nkv=64/8 |
 
 图例:形状见上文;耗时是单次调用这个 RoPE + KV 写入算子的 GPU 时间,不是整个位置编码阶段;每行 = 一个 hpc-ops 变体对一个参考算子;n = 参与统计的形状数;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**。
 
 | hpc-ops 的变体 | 形状数 n | 受限类型(计算/访存:形状数) | 实际达到(中位,单位见该格) | roofline 利用率:中位 / 最高(有效行数/总行数) | 小工作集行数 | 延迟受限行数 |
 |---|---|---|---|---|---|---|
-| `rope_norm_store_kv (rope only, policy 0)` | 8 | 访存 8 | 2.57 TB/s | 104% / 105% (2/8 行有效);含无效行的中位 44%(含延迟受限/小工作集行,仅供参考) | 6 | 3 |
-| `rope_norm_store_kv (norm->rope, policy 2)` | 8 | 访存 8 | 2.54 TB/s | 103% / 103% (2/8 行有效);含无效行的中位 44%(含延迟受限/小工作集行,仅供参考) | 6 | 3 |
-| `rope_norm_store_kv (rope only, policy 0, clear_tail=False)` | 8 | 访存 8 | 3.46 TB/s | 104% / 104% (2/8 行有效);含无效行的中位 60%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
-| `rope_norm_store_kv (norm->rope, policy 2, clear_tail=False)` | 8 | 访存 8 | 3.37 TB/s | 102% / 103% (2/8 行有效);含无效行的中位 58%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
-| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8)` | 8 | 访存 8 | 1.36 TB/s | 70% / 71% (2/8 行有效);含无效行的中位 23%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
-| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8, clear_tail=False)` | 8 | 访存 8 | 1.75 TB/s | 69% / 70% (2/8 行有效);含无效行的中位 30%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
+| `rope_norm_store_kv (rope only, policy 0)` | 8 | 访存 8 | 2.73 TB/s | 108% / 108% (2/8 行有效);含无效行的中位 47%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
+| `rope_norm_store_kv (norm->rope, policy 2)` | 8 | 访存 8 | 2.72 TB/s | 107% / 107% (2/8 行有效);含无效行的中位 47%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
+| `rope_norm_store_kv (rope only, policy 0, clear_tail=False)` | 8 | 访存 8 | 3.72 TB/s | 108% / 108% (2/8 行有效);含无效行的中位 64%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
+| `rope_norm_store_kv (norm->rope, policy 2, clear_tail=False)` | 8 | 访存 8 | 3.65 TB/s | 107% / 107% (2/8 行有效);含无效行的中位 63%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
+| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8)` | 8 | 访存 8 | 1.42 TB/s | 70% / 71% (2/8 行有效);含无效行的中位 25%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
+| `rope_norm_store_kv_fp8 (norm->rope, dyn q fp8, clear_tail=False)` | 8 | 访存 8 | 1.76 TB/s | 70% / 70% (2/8 行有效);含无效行的中位 30%(含延迟受限/小工作集行,仅供参考) | 6 | 4 |
 
 图例:每行 = 一个 hpc-ops 变体在其全部 n 个形状上的 roofline 统计;'实际达到'是该变体的中位吞吐(TFLOPS 或 GB/s);roofline 利用率 = 理想耗时(按本机实测算力/带宽上限算出的下限)÷ 实测耗时,越大越接近硬件极限(定义与 `*` 的含义见 §0);小工作集 = 工作集 <200 MB 的访存受限行(可能被缓存服务),延迟受限 = 耗时 <10 µs 的行,这两类行不计入 roofline 百分比。
 
@@ -1954,16 +1958,16 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 
 | hpc-ops 的变体 | 对比对象(参考库的哪个算子) | 形状数 n | 对该参考的相对性能:几何平均 | 对该参考的相对性能:最好 / 中位 / 最差 | 最差的形状 | 最好的形状 |
 |---|---|---|---|---|---|---|
-| `fused_rmsnorm_with_scale (static fp8 out)` | aiter rmsnorm2d_fwd_opus (bf16 out) | 12 | 170% [快 70%] | 237% [快 137%] / 159% [快 59%] / 139% [快 39%] | H=7168 T=65536 | H=7168 T=64 |
-| `fused_rmsnorm_with_scale (static fp8 out)` | aiter rmsnorm2d_fwd_with_dynamicquant_opus | 12 | 268% [快 168%] | 432% [快 332%] / 251% [快 151%] / 191% [快 91%] | H=7168 T=4096 | H=7168 T=64 |
-| `fused_rmsnorm_with_scale (static fp8 out)` | flydsl rmsnorm_fwd (bf16 out) | 12 | 113% [快 13%] | 134% [快 34%] / 114% [快 14%] / 92% [慢 8%] | H=4096 T=1 | H=4096 T=65536 |
+| `fused_rmsnorm_with_scale (static fp8 out)` | aiter rmsnorm2d_fwd_opus (bf16 out) | 12 | 180% [快 80%] | 242% [快 142%] / 170% [快 70%] / 142% [快 42%] | H=7168 T=65536 | H=7168 T=64 |
+| `fused_rmsnorm_with_scale (static fp8 out)` | aiter rmsnorm2d_fwd_with_dynamicquant_opus | 12 | 283% [快 183%] | 440% [快 340%] / 298% [快 198%] / 196% [快 96%] | H=7168 T=65536 | H=7168 T=64 |
+| `fused_rmsnorm_with_scale (static fp8 out)` | flydsl rmsnorm_fwd (bf16 out) | 12 | 120% [快 20%] | 182% [快 82%] / 119% [快 19%] / 92% [慢 8%] | H=4096 T=1 | H=4096 T=4096 |
 
 图例:形状 `H=4096 T=64` = hidden 维 4096、64 个 token;耗时是单次调用这个 RMSNorm 算子的 GPU 时间;每行 = 一个 hpc-ops 变体对一个参考算子;n = 参与统计的形状数;相对性能 X = 参考库同类算子耗时 ÷ hpc-ops 算子耗时 × 100,**越大越好**:X > 100% 表示 hpc-ops 更快,X < 100% 表示更慢,方括号里换算成快/慢多少;耗时单位 µs,**越小越好**。
 
 | hpc-ops 的变体 | 形状数 n | 受限类型(计算/访存:形状数) | 实际达到(中位,单位见该格) | roofline 利用率:中位 / 最高(有效行数/总行数) | 小工作集行数 | 延迟受限行数 |
 |---|---|---|---|---|---|---|
-| `fused_rmsnorm_with_scale (static fp8 out)` | 12 | 访存 12 | 2.97 TB/s | 102% / 104% (3/12 行有效);含无效行的中位 51%(含延迟受限/小工作集行,仅供参考) | 9 | 7 |
-| `fused_rmsnorm_with_scale is_moe (fp32+2xfp8)` | 12 | 访存 12 | 3.20 TB/s | 98% / 114% (4/12 行有效);含无效行的中位 55%(含延迟受限/小工作集行,仅供参考) | 8 | 6 |
+| `fused_rmsnorm_with_scale (static fp8 out)` | 12 | 访存 12 | 3.19 TB/s | 104% / 105% (3/12 行有效);含无效行的中位 55%(含延迟受限/小工作集行,仅供参考) | 9 | 7 |
+| `fused_rmsnorm_with_scale is_moe (fp32+2xfp8)` | 12 | 访存 12 | 3.62 TB/s | 113% / 119% (4/12 行有效);含无效行的中位 62%(含延迟受限/小工作集行,仅供参考) | 8 | 6 |
 
 图例:每行 = 一个 hpc-ops 变体在其全部 n 个形状上的 roofline 统计;'实际达到'是该变体的中位吞吐(TFLOPS 或 GB/s);roofline 利用率 = 理想耗时(按本机实测算力/带宽上限算出的下限)÷ 实测耗时,越大越接近硬件极限(定义与 `*` 的含义见 §0);小工作集 = 工作集 <200 MB 的访存受限行(可能被缓存服务),延迟受限 = 耗时 <10 µs 的行,这两类行不计入 roofline 百分比。
 
@@ -2043,25 +2047,25 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 |---|---|---|---|---|---|---|
 | `count_and_gather`(对 AITER 排序 + gather 代理)(§5.4) | AITER | 4/4(100%) | 328% [快 228%](S=1 K=8 E=256 H=7168) | 161% [快 61%] | 无明显集中(各形状都有领先 case) | 代理里含 3 个胶水 kernel(profiler);S=4096 我们自己的 gather 比 torch 慢约 9%;`fuse_moe` 不走这个 gather |
 | `fuse_ihc_head`(§6) | AITER | 6/6(100%) | 153% [快 53%](B=4096 hc=4 H=4096) | 124% [快 24%] | 无明显集中(各形状都有领先 case) | 接口不同,类比 |
-| `rope_norm_store_kv` clear_tail=False(§7) | AITER | 8/8(100%) | 370% [快 270%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 244% [快 144%] | 无明显集中(各形状都有领先 case) | 前提:无人读 KV 尾部 |
-| `rope_norm_store_kv` clear_tail=False(§7) | FlyDSL | 8/8(100%) | 346% [快 246%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 208% [快 108%] | 无明显集中(各形状都有领先 case) | 前提:无人读 KV 尾部 |
-| `rope_norm_store_kv_fp8` 默认(§7) | AITER | 8/8(100%) | 335% [快 235%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 184% [快 84%] | 无明显集中(各形状都有领先 case) | 同约定 |
-| `rope_norm_store_kv_fp8` clear_tail=False(§7) | AITER | 8/8(100%) | 333% [快 233%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 209% [快 109%] | 无明显集中(各形状都有领先 case) | 前提:无人读 KV 尾部 |
+| `rope_norm_store_kv` 默认(clear_tail=True)(§7) | AITER | 8/8(100%) | 386% [快 286%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 217% [快 117%] | 无明显集中(各形状都有领先 case) | FlyDSL 仅 rope(对 policy 0) |
+| `rope_norm_store_kv` clear_tail=False(§7) | AITER | 8/8(100%) | 384% [快 284%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 259% [快 159%] | 无明显集中(各形状都有领先 case) | 前提:无人读 KV 尾部 |
+| `rope_norm_store_kv` clear_tail=False(§7) | FlyDSL | 8/8(100%) | 357% [快 257%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 217% [快 117%] | 无明显集中(各形状都有领先 case) | 前提:无人读 KV 尾部 |
+| `rope_norm_store_kv_fp8` 默认(§7) | AITER | 8/8(100%) | 338% [快 238%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 189% [快 89%] | 无明显集中(各形状都有领先 case) | 同约定 |
+| `rope_norm_store_kv_fp8` clear_tail=False(§7) | AITER | 8/8(100%) | 338% [快 238%](prefill req=8 newtok=512 rows=4096 nq/nkv=64/8) | 210% [快 110%] | 无明显集中(各形状都有领先 case) | 前提:无人读 KV 尾部 |
 | `act_mul_and_quant`(对 per-128 动态量化)(§8) | AITER | 4/4(100%) | 155% [快 55%](rows=32768 inter=4608) | 150% [快 50%] | 无明显集中(各形状都有领先 case) | 约定不同(AITER 做 per-128 动态量化) |
 | `masked_act_mul_and_quant`(对 AITER 稠密)(§8) | AITER | 3/3(100%) | 105% [快 5%](E=32 cap=1024 inter=4096 valid=32768 (full)) | 104% [快 4%] | 无明显集中(各形状都有领先 case) | AITER 无 mask |
 | `masked_act_mul_and_quant`(对 AITER 全部含填充行)(§8) | AITER | 3/3(100%) | 139% [快 39%](E=128 cap=128 inter=2048 valid=10517 (partial)) | 136% [快 36%] | 无明显集中(各形状都有领先 case) | AITER 需处理填充行,有利于我们 |
 | `scaled_fp8_quant`(对 dynamic)(§8) | AITER | 5/5(100%) | 794% [快 694%](rows=16384 H=4096) | 439% [快 339%] | 无明显集中(各形状都有领先 case) | 约定不同(AITER 动态 scale) |
-| `fused_rmsnorm_with_scale`(对 bf16 输出)(§9) | AITER | 12/12(100%) | 237% [快 137%](H=7168 T=64) | 170% [快 70%] | 无明显集中(各形状都有领先 case) | 输出类型不同(我们 fp8,字节更少) |
-| `fused_rmsnorm_with_scale`(对动态量化)(§9) | AITER | 12/12(100%) | 432% [快 332%](H=7168 T=64) | 268% [快 168%] | 无明显集中(各形状都有领先 case) | 约定不同(AITER 动态量化) |
+| `fused_rmsnorm_with_scale`(对 bf16 输出)(§9) | AITER | 12/12(100%) | 242% [快 142%](H=7168 T=64) | 180% [快 80%] | 无明显集中(各形状都有领先 case) | 输出类型不同(我们 fp8,字节更少) |
+| `fused_rmsnorm_with_scale`(对动态量化)(§9) | AITER | 12/12(100%) | 440% [快 340%](H=7168 T=64) | 283% [快 183%] | 无明显集中(各形状都有领先 case) | 约定不同(AITER 动态量化) |
 | `fused_sampler`(temperature,对 `random_sample`)(§11) | AITER | 8/8(100%) | 1181% [快 1081%](B=1 V=120832 float32) | 431% [快 331%] | 无明显集中(各形状都有领先 case) | B=1 的差距来自 AITER `random_sample` 是单 block 串行 kernel(grid=[1],51 µs),不是启动开销;B=256 持平(profiler 实测) |
 | `fused_sampler`(topk+topp,对 softmax+`top_k_top_p`)(§11) | AITER | 4/4(100%) | 1043% [快 943%](B=8 V=120832 float32) | 506% [快 406%] | 无明显集中(各形状都有领先 case) | 管线类比,约定不同 |
 | `group_gemm_pertensor_fp8`(分组 GEMM,per-tensor fp8)(§4.2) | FlyDSL | 9/10(90%) | 164% [快 64%](G=32 stage2 7168x2048 m/grp=1024) | 134% [快 34%] | 无明显集中(各形状都有领先 case) | FlyDSL stage 含额外工作(对我们有利的口径) |
 | `group_gemm_blockwise_fp8`(分组 GEMM,blockwise fp8)(§4.3) | FlyDSL | 9/10(90%) | 143% [快 43%](G=32 stage2 7168x2048 m/grp=1024) | 121% [快 21%] | 无明显集中(各形状都有领先 case) | FlyDSL stage 含额外工作(对我们有利的口径) |
+| `fused_rmsnorm_with_scale`(对 bf16 输出)(§9) | FlyDSL | 10/12(83%) | 182% [快 82%](H=4096 T=4096) | 120% [快 20%] | 无明显集中(各形状都有领先 case) | 输出类型不同(我们 fp8,字节更少) |
 | `scaled_fp8_quant`(对 static)(§8) | AITER | 4/5(80%) | 106% [快 6%](rows=65536 H=7168) | 103% [快 3%] | H∈{7168}(全部 {4096,7168});rows∈{1,64,4096,65536}(全部 {1,64,4096,16384,65536}) | 逐位一致 |
 | `fuse_moe`(= `fuse_moe_pertensor_fp8`,per-tensor fp8)(§5.1) | FlyDSL | 17/22(77%) | 143% [快 43%](E=128 T=16384) | 110% [快 10%] | 无明显集中(各形状都有领先 case) | FlyDSL 为估算(含 AITER 多出的排序与两次量化 kernel,扣掉后 T≤256 的领先大部分消失);E=256 无 FlyDSL |
-| `rope_norm_store_kv` 默认(clear_tail=True)(§7) | AITER | 6/8(75%) | 372% [快 272%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 199% [快 99%] | req∈{1,4,8,64}(全部 {1,4,8,64,256});rows∈{1,64,4096,16384,32768}(全部 {1,64,256,4096,16384,32768}) | FlyDSL 仅 rope(对 policy 0) |
-| `rope_norm_store_kv` 默认(clear_tail=True)(§7) | FlyDSL | 6/8(75%) | 348% [快 248%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 166% [快 66%] | req∈{1,4,8,64}(全部 {1,4,8,64,256});rows∈{1,64,4096,16384,32768}(全部 {1,64,256,4096,16384,32768}) | FlyDSL 仅 rope(对 policy 0) |
-| `fused_rmsnorm_with_scale`(对 bf16 输出)(§9) | FlyDSL | 9/12(75%) | 134% [快 34%](H=4096 T=65536) | 113% [快 13%] | 无明显集中(各形状都有领先 case) | 输出类型不同(我们 fp8,字节更少) |
+| `rope_norm_store_kv` 默认(clear_tail=True)(§7) | FlyDSL | 6/8(75%) | 358% [快 258%](prefill req=8 newtok=2048 rows=16384 nq/nkv=64/8) | 181% [快 81%] | req∈{1,4,8,64}(全部 {1,4,8,64,256});rows∈{1,64,4096,16384,32768}(全部 {1,64,256,4096,16384,32768}) | FlyDSL 仅 rope(对 policy 0) |
 | `fuse_moe`(= `fuse_moe_pertensor_fp8`,per-tensor fp8)(§5.1) | AITER | 24/33(73%) | 152% [快 52%](E=128 T=16384) | 110% [快 10%] | 无明显集中(各形状都有领先 case) | FlyDSL 为估算(含 AITER 多出的排序与两次量化 kernel,扣掉后 T≤256 的领先大部分消失);E=256 无 FlyDSL |
 | `fuse_ihc_pre`(§6) | AITER | 4/6(67%) | 123% [快 23%](B=1 hc=4 H=4096) | 105% [快 5%] | B∈{1,4096,16384}(全部 {1,128,4096,16384}) | 接口不同,类比 |
 | `reduce`(§5.5) | AITER | 3/5(60%) | 159% [快 59%](S=64 K=8 H=7168) | 120% [快 20%] | S∈{1,64,4096}(全部 {1,64,4096,16384}) | K=8 时 AITER 退化为 torch.sum;K=4 S=4096 的领先落在 MALL 常驻的工作集上,K=8 大 S 比 torch.sum 慢约 11% |
@@ -2084,16 +2088,17 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 | `count_and_gather`(对纯排序参考)(§5.4) | AITER | 2/12(17%) | 150% [快 50%](S=1 K=8 E=256 H=7168) | 27% [慢 73%] | S∈{1}(全部 {1,64,4096,16384}) | 口径不同:参考只排序,我们还做 gather(对我们不利) |
 | `fuse_ihc_post`(§6) | AITER | 1/6(17%) | 105% [快 5%](B=128 hc=4 H=4096) | 98% [慢 2%] | B∈{128}(全部 {1,128,4096,16384});H∈{4096}(全部 {4096,6144}) | 接口不同,类比 |
 | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V)(§3.1) | AITER | 2/15(13%) | 154% [快 54%](B=1 S=1024) | 91% [慢 9%] | B∈{1}(全部 {1,2,4,8,16,32});S∈{1024,2048}(全部 {1024,2048,4096,8192,16384,32768}) | 同约定 |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2) | AITER | 2/15(13%) | 134% [快 34%](B=1 S=1024) | 85% [慢 15%] | B∈{1}(全部 {1,2,4,8,16,32});S∈{1024,2048}(全部 {1024,2048,4096,8192,16384,32768}) | 参考非分页 |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2) | AITER | 2/15(13%) | 141% [快 41%](B=1 S=1024) | 86% [慢 14%] | B∈{1}(全部 {1,2,4,8,16,32});S∈{1024,2048}(全部 {1024,2048,4096,8192,16384,32768}) | 参考非分页 |
 | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K/V per-tensor scale)(§3.3) | AITER | 2/15(13%) | 150% [快 50%](B=1 S=1024) | 85% [慢 15%] | B∈{1}(全部 {1,2,4,8,16,32});S∈{1024,2048}(全部 {1024,2048,4096,8192,16384,32768}) | 参考非分页 |
 | `attention_decode_fp8`(fp8,decode 阶段,K per-token scale)(§3.8) | FlyDSL | 7/60(12%) | 160% [快 60%](mtp=0 B=1 ctx=16384) | 90% [慢 10%] | B∈{1,8}(全部 {1,8,32,64,128,256});ctx∈{4096,8192,16384,32768}(全部 {2048,4096,8192,16384,32768}) | AITER 行为 per-tensor 类比 |
 | `topk`(对 `topk_select`)(§10) | AITER | 1/9(11%) | 136% [快 36%](M=64 N=32768 k=512) | 66% [慢 34%] | M∈{64}(全部 {8,64,1024});N∈{32768}(全部 {16384,32768,65536,131072});k∈{512}(全部 {512,2048}) | 同约定 |
 | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V)(§3.1) | FlyDSL | 1/15(7%) | 114% [快 14%](B=1 S=1024) | 91% [慢 9%] | B∈{1}(全部 {1,2,4,8,16,32});S∈{1024}(全部 {1024,2048,4096,8192,16384,32768}) | 同约定 |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2) | FlyDSL | 1/15(7%) | 104% [快 4%](B=1 S=1024) | 85% [慢 15%] | B∈{1}(全部 {1,2,4,8,16,32});S∈{1024}(全部 {1024,2048,4096,8192,16384,32768}) | 参考非分页 |
 | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K/V per-tensor scale)(§3.3) | FlyDSL | 1/15(7%) | 134% [快 34%](B=1 S=2048) | 92% [慢 8%] | B∈{1}(全部 {1,2,4,8,16,32});S∈{2048}(全部 {1024,2048,4096,8192,16384,32768}) | 参考非分页 |
 
 图例:每行 = 一个 hpc-ops 算子对一个参考库(AITER 或 FlyDSL)的同类算子;相对性能 X 的定义见 §0(>100% = hpc-ops 更快,越大越好);'领先' = 单个形状上 X ≥ 100.5%;'快出现在哪些形状' 里 `B∈{1}(全部 {1,2,…})` 表示领先的形状都落在 B=1,括号内是该维度的全部取值。
 
-**从未领先的(算子,参考):** `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) 对 FlyDSL、`attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K per-token scale) 对 AITER、`attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K per-token scale) 对 FlyDSL、`gemm_bf16xfp32`(单次参考口径) 对 FlyDSL、`count_and_gather`(对纯排序参考) 对 FlyDSL、`topk`(对 `top_k_per_row_prefill`) 对 AITER。
+**从未领先的(算子,参考):** `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K per-token scale) 对 AITER、`attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K per-token scale) 对 FlyDSL、`gemm_bf16xfp32`(单次参考口径) 对 FlyDSL、`count_and_gather`(对纯排序参考) 对 FlyDSL、`topk`(对 `top_k_per_row_prefill`) 对 AITER。
 
 ### B. 基本持平(几何平均在 ±5% 内,95%–105%)
 
@@ -2126,9 +2131,9 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 | `gemm_bf16xfp32`(单次参考口径)(§4.5) | FlyDSL | 75% [慢 25%] | 0/14 | 50% [慢 50%](n=2048 K=4096 m=32768) | 我们做两次 GEMM 取 fp32 精度,参考一次;不是同口径 | 我们 2 次 GEMM 得 fp32 精度,参考 1 次;对 AITER 的 3 个领先是对其'没有调优配置'的兜底路径(hipBLASLt / skinny kernel) |
 | `fused_sampler`(temperature,对 `greedy_sample`)(§11) | AITER | 82% [慢 18%] | 4/8 | 23% [慢 77%](B=256 V=120832 bfloat16) | argmax 下限,语义不同,不是同类比较 | 语义不同:argmax 下限 |
 | `attention_decode_fp8`(fp8,decode 阶段,K per-token scale)(§3.8) | AITER | 84% [慢 16%] | 10/60 | 58% [慢 42%](mtp=2 B=64 ctx=2048) | mtp=2 与大 batch 需要 K/V 直入 MFMA 寄存器等更底层的控制(status 第 27 节,推断) | AITER 行为 per-tensor 类比 |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2) | FlyDSL | 84% [慢 16%] | 0/15 | 78% [慢 22%](B=1 S=4096) | Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理(status 第 28 节,推断);paged 另有分页开销(我们读 paged cache,参考读连续张量) | 参考非分页 |
 | `attention_with_kvcache_prefill_fp8`(fp8,prefill 阶段,K/V per-tensor scale)(§3.3) | AITER | 85% [慢 15%] | 2/15 | 77% [慢 23%](B=2 S=16384) | Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理(status 第 28 节,推断);paged 另有分页开销(我们读 paged cache,参考读连续张量) | 参考非分页 |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2) | AITER | 85% [慢 15%] | 2/15 | 76% [慢 24%](B=1 S=4096) | Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理(status 第 28 节,推断);paged 另有分页开销(我们读 paged cache,参考读连续张量) | 参考非分页 |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2) | FlyDSL | 85% [慢 15%] | 1/15 | 79% [慢 21%](B=1 S=4096) | Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理(status 第 28 节,推断);paged 另有分页开销(我们读 paged cache,参考读连续张量) | 参考非分页 |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache)(§3.2) | AITER | 86% [慢 14%] | 2/15 | 77% [慢 23%](B=1 S=4096) | Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理(status 第 28 节,推断);paged 另有分页开销(我们读 paged cache,参考读连续张量) | 参考非分页 |
 | `attention_decode_fp8`(fp8,decode 阶段,K per-token scale)(§3.8) | FlyDSL | 90% [慢 10%] | 7/60 | 73% [慢 27%](mtp=2 B=64 ctx=2048) | mtp=2 与大 batch 需要 K/V 直入 MFMA 寄存器等更底层的控制(status 第 27 节,推断) | AITER 行为 per-tensor 类比 |
 | `gated_mla_gemm`(§4.6) | AITER | 90% [慢 10%] | 1/6 | 78% [慢 22%](N=16384 K=6144 m=16384) | m≤256 已调优,m≥1024 仍落后 17%–22%(受限于该编译器能稳定构建的 tile / 调度) | 参考 = GEMM + torch 门控;领先主要来自省掉参考的门控 kernel,对 AITER 单纯 GEMM 在 m≥1024 仍落后(m=1024 约 67%),只有 m=256 例外 |
 | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V)(§3.1) | FlyDSL | 91% [慢 9%] | 1/15 | 85% [慢 15%](B=1 S=4096) | Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理(status 第 28 节,推断);paged 另有分页开销 | 同约定 |
@@ -2147,7 +2152,7 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 
 | 缺口(算子 / 形状范围) | 当前数据(相对性能均为对参考库的 X,>100% = hpc-ops 更快) |
 |---|---|
-| attention prefill 算子的大序列形状(S≥8192) | `attention_prefill_bf16` 对 AITER 的相对性能 84% [慢 16%] – 86% [慢 14%](几何平均 85% [慢 15%]);`attention_with_kvcache_prefill_bf16`(paged)对 AITER 78% [慢 22%] – 79% [慢 21%];`attention_with_kvcache_prefill_fp8`(K/V per-tensor)对 AITER 77% [慢 23%] – 79% [慢 21%];`attention_with_kvcache_prefill_fp8`(K per-token,全部形状)对 AITER per-tensor 算子的类比 52% [慢 48%] – 87% [慢 13%];roofline bf16 ≤ 62%、fp8 ≤ 46%。已知原因(status 第 28 节):Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理,K 转置加载已合入,再抠估计 <5%(推断)。 |
+| attention prefill 算子的大序列形状(S≥8192) | `attention_prefill_bf16` 对 AITER 的相对性能 84% [慢 16%] – 86% [慢 14%](几何平均 85% [慢 15%]);`attention_with_kvcache_prefill_bf16`(paged)对 AITER 78% [慢 22%] – 80% [慢 20%];`attention_with_kvcache_prefill_fp8`(K/V per-tensor)对 AITER 77% [慢 23%] – 79% [慢 21%];`attention_with_kvcache_prefill_fp8`(K per-token,全部形状)对 AITER per-tensor 算子的类比 52% [慢 48%] – 87% [慢 13%];roofline bf16 ≤ 62%、fp8 ≤ 46%。已知原因(status 第 28 节):Triton 路线缺 AITER 式三 cluster 调度与 masked 尾部处理,K 转置加载已合入,再抠估计 <5%(推断)。 |
 | `attention_decode_bf16` 的 mtp=2 形状 | 对最快 AITER:mtp=0 几何平均 96% [慢 4%](最差 79% [慢 21%]),mtp=2 几何平均 87% [慢 13%](最差 66% [慢 34%])。mtp=2 最弱的是 B=1 与 B≥64(见 §3.6–§3.8 的 (mtp, B) 分组表);根因按 status 第 27 节是需要 K/V 直入 MFMA 寄存器等更底层的控制(推断)。 |
 | `attention_decode_fp8`(K per-tensor) 的 mtp=2 形状 | 对最快 AITER:mtp=0 几何平均 99% [慢 1%](最差 78% [慢 22%]),mtp=2 几何平均 90% [慢 10%](最差 60% [慢 40%]);对 FlyDSL:mtp=0 106% [快 6%],mtp=2 89% [慢 11%](最差 67% [慢 33%])。 |
 | `attention_decode_fp8`(K per-token) 的 mtp=2 形状 | 对最快 AITER:mtp=0 几何平均 91% [慢 9%](最差 67% [慢 33%]),mtp=2 几何平均 77% [慢 23%](最差 58% [慢 42%]);对 FlyDSL:mtp=0 96% [慢 4%],mtp=2 84% [慢 16%](最差 73% [慢 27%])。 |
@@ -2175,7 +2180,7 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 | `group_gemm_blockwise_fp8`(G=1 稠密 blockwise fp8 GEMM,热权重) | §4.1 | 41% / 52% (12) | 计算 12/访存 24 |
 | `fuse_ihc_pre` | §6 | 47% / 50% (3) | 访存 6 |
 | `gemm_bf16xfp32`(单次参考口径) | §4.5 | 47% / 60% (5) | 计算 5/访存 9 |
-| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | §3.2 | 50% / 58% (15) | 计算 15 |
+| `attention_with_kvcache_prefill_bf16`(bf16,prefill 阶段,paged KV cache) | §3.2 | 51% / 58% (15) | 计算 15 |
 | `attention_prefill_bf16`(bf16,prefill 阶段,连续 Q/K/V) | §3.1 | 53% / 62% (15) | 计算 15 |
 | `gated_mla_gemm` | §4.6 | 55% / 80% (6) | 计算 3/访存 3 |
 | `fuse_ihc_head` | §6 | 58% / 59% (3) | 访存 6 |
@@ -2192,12 +2197,12 @@ roofline:achieved 466 / 1074 TFLOPS(中位 / 最高);占对应 MFMA 峰值或带
 | `fuse_moe_blockwise` | §5.2 | 89% / 106% (33) | 计算 4/访存 29 |
 | `fuse_moe`(= `fuse_moe_pertensor_fp8`,per-tensor fp8) | §5.1 | 95% / 108% (33) | 计算 4/访存 29 |
 | `fuse_ihc_post` | §6 | 99% / 102% (4) | 访存 6 |
-| `fused_rmsnorm_with_scale`(对 bf16 输出) | §9 | 102% / 104% (3) | 访存 12 |
-| `fused_rmsnorm_with_scale`(对动态量化) | §9 | 102% / 104% (3) | 访存 12 |
+| `fused_rmsnorm_with_scale`(对 bf16 输出) | §9 | 104% / 105% (3) | 访存 12 |
+| `fused_rmsnorm_with_scale`(对动态量化) | §9 | 104% / 105% (3) | 访存 12 |
 
 图例:每行 = 一个 hpc-ops 算子(变体);'roofline 利用率' = 理想耗时 ÷ 实测耗时(§0),只统计有效行,括号里是有效行数;受限类型 = 该算子的形状里计算受限/访存受限各有几个;表按中位数从小到大(离硬件上限从远到近)排列。
 
-接近上限(中位 ≥ 75%):`attention_decode_bf16`(bf16,decode 阶段) 80%;`reduce` 87%;`fuse_moe_blockwise` 89%;`fuse_moe`(= `fuse_moe_pertensor_fp8`,per-tensor fp8) 95%;`fuse_ihc_post` 99%;`fused_rmsnorm_with_scale`(对 bf16 输出) 102%;`fused_rmsnorm_with_scale`(对动态量化) 102%。
+接近上限(中位 ≥ 75%):`attention_decode_bf16`(bf16,decode 阶段) 80%;`reduce` 87%;`fuse_moe_blockwise` 89%;`fuse_moe`(= `fuse_moe_pertensor_fp8`,per-tensor fp8) 95%;`fuse_ihc_post` 99%;`fused_rmsnorm_with_scale`(对 bf16 输出) 104%;`fused_rmsnorm_with_scale`(对动态量化) 104%。
 
 ## 15. 如何复现
 
