@@ -20,6 +20,7 @@ def _rmsnorm_scale_kernel(
     HIDDEN: tl.constexpr,
     BLOCK: tl.constexpr,
     IS_MOE: tl.constexpr,
+    STORE_CM: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
@@ -29,25 +30,25 @@ def _rmsnorm_scale_kernel(
     y = x * inv_rms * tl.load(W + cols, mask, other=0.0).to(tl.float32)
     # Divide by the scale as a multiply by its reciprocal, and saturate like the CUDA conversion.
     q = tl.minimum(tl.maximum(y * (1.0 / tl.load(SCALE)), -FP8_MAX), FP8_MAX)
-    tl.store(OUT + row * HIDDEN + cols, q.to(tl.float8e4nv), mask, cache_modifier=".wt")
+    tl.store(OUT + row * HIDDEN + cols, q.to(tl.float8e4nv), mask, cache_modifier=STORE_CM)
     if IS_MOE:
-        tl.store(OUT_FP32 + row * HIDDEN + cols, y, mask, cache_modifier=".wt")
+        tl.store(OUT_FP32 + row * HIDDEN + cols, y, mask, cache_modifier=STORE_CM)
         q2 = tl.minimum(tl.maximum(y * (1.0 / tl.load(SCALE + 1)), -FP8_MAX), FP8_MAX)
-        tl.store(OUT2 + row * HIDDEN + cols, q2.to(tl.float8e4nv), mask, cache_modifier=".wt")
+        tl.store(OUT2 + row * HIDDEN + cols, q2.to(tl.float8e4nv), mask, cache_modifier=STORE_CM)
 
 
 @triton.jit
 def _norm_chunk(
     x, w_ptr, cols, inv_rms, inv_scale, OUT, OUT_FP32, OUT2, row, HIDDEN: tl.constexpr, base,
-    SCALE, IS_MOE: tl.constexpr,
+    SCALE, IS_MOE: tl.constexpr, STORE_CM: tl.constexpr,
 ):  # fmt: skip
     y = x * inv_rms * tl.load(w_ptr + cols).to(tl.float32)
     q = tl.minimum(tl.maximum(y * inv_scale, -FP8_MAX), FP8_MAX)
-    tl.store(OUT + row * HIDDEN + base + cols, q.to(tl.float8e4nv), cache_modifier=".wt")
+    tl.store(OUT + row * HIDDEN + base + cols, q.to(tl.float8e4nv), cache_modifier=STORE_CM)
     if IS_MOE:
-        tl.store(OUT_FP32 + row * HIDDEN + base + cols, y, cache_modifier=".wt")
+        tl.store(OUT_FP32 + row * HIDDEN + base + cols, y, cache_modifier=STORE_CM)
         q2 = tl.minimum(tl.maximum(y * (1.0 / tl.load(SCALE + 1)), -FP8_MAX), FP8_MAX)
-        tl.store(OUT2 + row * HIDDEN + base + cols, q2.to(tl.float8e4nv), cache_modifier=".wt")
+        tl.store(OUT2 + row * HIDDEN + base + cols, q2.to(tl.float8e4nv), cache_modifier=STORE_CM)
 
 
 @triton.jit
@@ -64,6 +65,7 @@ def _rmsnorm_scale_chunked_kernel(
     C1: tl.constexpr,
     C2: tl.constexpr,
     IS_MOE: tl.constexpr,
+    STORE_CM: tl.constexpr,
 ):
     """RMSNorm for a hidden size that is not a power of two: the row is split into up to three
     power-of-two chunks (5120 = 4096 + 1024) instead of padding it to the next power of two, which
@@ -83,18 +85,21 @@ def _rmsnorm_scale_chunked_kernel(
     inv_rms = tl.rsqrt(ss / HIDDEN + eps)
     inv_scale = 1.0 / tl.load(SCALE)
     _norm_chunk(
-        x0, W, cols0, inv_rms, inv_scale, OUT, OUT_FP32, OUT2, row, HIDDEN, 0, SCALE, IS_MOE
-    )
+        x0, W, cols0, inv_rms, inv_scale, OUT, OUT_FP32, OUT2, row, HIDDEN, 0, SCALE, IS_MOE,
+        STORE_CM,
+    )  # fmt: skip
     _norm_chunk(
-        x1, W + C0, cols1, inv_rms, inv_scale, OUT, OUT_FP32, OUT2, row, HIDDEN, C0, SCALE, IS_MOE
-    )
+        x1, W + C0, cols1, inv_rms, inv_scale, OUT, OUT_FP32, OUT2, row, HIDDEN, C0, SCALE, IS_MOE,
+        STORE_CM,
+    )  # fmt: skip
     if C2 > 0:
         _norm_chunk(
             x2, W + C0 + C1, cols2, inv_rms, inv_scale, OUT, OUT_FP32, OUT2, row, HIDDEN, C0 + C1,
-            SCALE, IS_MOE,
+            SCALE, IS_MOE, STORE_CM,
         )  # fmt: skip
 
 
+_WRITE_THROUGH_MIN_ROWS = 256  # MoE variant only
 _CHUNKED_MIN_ROWS = 1024  # below this the padded kernel is 12-25% faster (D=5120, 512 rows)
 
 
@@ -112,6 +117,9 @@ def rmsnorm_with_scale_async(x, weight, scale, eps, is_moe, out, out_fp32, out2)
     rows, hidden = x.shape
     if not rows:
         return
+    # Write-through stores are 4-50% faster from 512 rows on and for the static output at any row
+    # count; the three-output MoE variant loses 1-4% at 1-64 rows (the outputs are never read back).
+    store_cm = ".wt" if (not is_moe or rows >= _WRITE_THROUGH_MIN_ROWS) else ""
     block = triton.next_power_of_2(hidden)
     chunks = _pow2_chunks(hidden)
     if (
@@ -135,11 +143,23 @@ def rmsnorm_with_scale_async(x, weight, scale, eps, is_moe, out, out_fp32, out2)
                 c[1],
                 c[2],
                 is_moe,
+                store_cm,
                 num_warps=_chunked_warps(hidden),
             )
         return
     warps = 1 if block <= 512 else (4 if block <= 4096 else 8)
     with torch.cuda.device(x.device):
         _rmsnorm_scale_kernel[(rows,)](
-            x, weight, out, out_fp32, out2, scale, eps, hidden, block, is_moe, num_warps=warps
+            x,
+            weight,
+            out,
+            out_fp32,
+            out2,
+            scale,
+            eps,
+            hidden,
+            block,
+            is_moe,
+            store_cm,
+            num_warps=warps,
         )

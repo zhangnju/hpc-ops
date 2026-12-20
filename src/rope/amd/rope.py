@@ -32,13 +32,11 @@ def _store_pair_fp8(destination, first, second, offsets, multiplier, limit, mask
         destination[:, None] + offsets[None, :],
         first.to(tl.float8e4nv),
         mask=mask,
-        cache_modifier=".wt",
     )
     tl.store(
         destination[:, None] + offsets[None, :] + 64,
         second.to(tl.float8e4nv),
         mask=mask,
-        cache_modifier=".wt",
     )
 
 
@@ -191,7 +189,6 @@ def _process_tile(
                 destination[:, None] + vi[None, :],
                 v_quant.to(tl.float8e4nv),
                 mask=live,
-                cache_modifier=".wt",
             )
 
 
