@@ -18,8 +18,8 @@ def _norm_pair(first, second, weight_first, weight_second):
 
 @triton.jit
 def _store_pair(destination, first, second, offsets, mask):
-    tl.store(destination[:, None] + offsets[None, :], first, mask=mask)
-    tl.store(destination[:, None] + offsets[None, :] + 64, second, mask=mask)
+    tl.store(destination[:, None] + offsets[None, :], first, mask=mask, cache_modifier=".wt")
+    tl.store(destination[:, None] + offsets[None, :] + 64, second, mask=mask, cache_modifier=".wt")
 
 
 # FP8 stores multiply by the quantization multiplier and saturate; a plain cast would turn values
@@ -28,8 +28,18 @@ def _store_pair(destination, first, second, offsets, mask):
 def _store_pair_fp8(destination, first, second, offsets, multiplier, limit, mask):
     first = tl.minimum(tl.maximum(first * multiplier, -limit), limit)
     second = tl.minimum(tl.maximum(second * multiplier, -limit), limit)
-    tl.store(destination[:, None] + offsets[None, :], first.to(tl.float8e4nv), mask=mask)
-    tl.store(destination[:, None] + offsets[None, :] + 64, second.to(tl.float8e4nv), mask=mask)
+    tl.store(
+        destination[:, None] + offsets[None, :],
+        first.to(tl.float8e4nv),
+        mask=mask,
+        cache_modifier=".wt",
+    )
+    tl.store(
+        destination[:, None] + offsets[None, :] + 64,
+        second.to(tl.float8e4nv),
+        mask=mask,
+        cache_modifier=".wt",
+    )
 
 
 # Last request whose QINDEX entry is at or below `row` (-1 when none).
@@ -173,11 +183,16 @@ def _process_tile(
         else:
             destination = VCACHE + physical * V_STRIDE + kv_offset
         if QUANT == 0:
-            tl.store(destination[:, None] + vi[None, :], value, mask=live)
+            tl.store(destination[:, None] + vi[None, :], value, mask=live, cache_modifier=".wt")
         else:
             v_quant = value.to(tl.float32) * (1.0 / tl.load(V_SCALE))
             v_quant = tl.minimum(tl.maximum(v_quant, -upper_max), upper_max)
-            tl.store(destination[:, None] + vi[None, :], v_quant.to(tl.float8e4nv), mask=live)
+            tl.store(
+                destination[:, None] + vi[None, :],
+                v_quant.to(tl.float8e4nv),
+                mask=live,
+                cache_modifier=".wt",
+            )
 
 
 # Each program handles TILES tiles of four heads of one token, so the request lookup and the RoPE
@@ -256,8 +271,18 @@ def _rope_kernel(
             for start in range(first, BLOCK_SIZE * page_width, TAIL_SPLITS * TAIL_TILE):
                 idx = start + tl.arange(0, TAIL_TILE)
                 zero = tl.zeros((TAIL_TILE,), tl.float32)  # converts to the bf16 or fp8 cache type
-                tl.store(KCACHE + physical * K_STRIDE + idx, zero, idx < BLOCK_SIZE * page_width)
-                tl.store(VCACHE + physical * V_STRIDE + idx, zero, idx < BLOCK_SIZE * page_width)
+                tl.store(
+                    KCACHE + physical * K_STRIDE + idx,
+                    zero,
+                    idx < BLOCK_SIZE * page_width,
+                    cache_modifier=".wt",
+                )
+                tl.store(
+                    VCACHE + physical * V_STRIDE + idx,
+                    zero,
+                    idx < BLOCK_SIZE * page_width,
+                    cache_modifier=".wt",
+                )
     else:
         program = program - tails
         row = program // groups
@@ -377,7 +402,7 @@ def _rope_kernel(
                         )
 
 
-TAIL_TILE = 4096
+TAIL_TILE = 2048
 TAIL_PROGRAMS = 256
 TWO_TILE_ROWS = 128
 TWO_TILE_ROWS_SMALL = 512

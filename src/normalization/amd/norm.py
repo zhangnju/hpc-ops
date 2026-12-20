@@ -29,11 +29,11 @@ def _rmsnorm_scale_kernel(
     y = x * inv_rms * tl.load(W + cols, mask, other=0.0).to(tl.float32)
     # Divide by the scale as a multiply by its reciprocal, and saturate like the CUDA conversion.
     q = tl.minimum(tl.maximum(y * (1.0 / tl.load(SCALE)), -FP8_MAX), FP8_MAX)
-    tl.store(OUT + row * HIDDEN + cols, q.to(tl.float8e4nv), mask)
+    tl.store(OUT + row * HIDDEN + cols, q.to(tl.float8e4nv), mask, cache_modifier=".wt")
     if IS_MOE:
-        tl.store(OUT_FP32 + row * HIDDEN + cols, y, mask)
+        tl.store(OUT_FP32 + row * HIDDEN + cols, y, mask, cache_modifier=".wt")
         q2 = tl.minimum(tl.maximum(y * (1.0 / tl.load(SCALE + 1)), -FP8_MAX), FP8_MAX)
-        tl.store(OUT2 + row * HIDDEN + cols, q2.to(tl.float8e4nv), mask)
+        tl.store(OUT2 + row * HIDDEN + cols, q2.to(tl.float8e4nv), mask, cache_modifier=".wt")
 
 
 @triton.jit
@@ -43,11 +43,11 @@ def _norm_chunk(
 ):  # fmt: skip
     y = x * inv_rms * tl.load(w_ptr + cols).to(tl.float32)
     q = tl.minimum(tl.maximum(y * inv_scale, -FP8_MAX), FP8_MAX)
-    tl.store(OUT + row * HIDDEN + base + cols, q.to(tl.float8e4nv))
+    tl.store(OUT + row * HIDDEN + base + cols, q.to(tl.float8e4nv), cache_modifier=".wt")
     if IS_MOE:
-        tl.store(OUT_FP32 + row * HIDDEN + base + cols, y)
+        tl.store(OUT_FP32 + row * HIDDEN + base + cols, y, cache_modifier=".wt")
         q2 = tl.minimum(tl.maximum(y * (1.0 / tl.load(SCALE + 1)), -FP8_MAX), FP8_MAX)
-        tl.store(OUT2 + row * HIDDEN + base + cols, q2.to(tl.float8e4nv))
+        tl.store(OUT2 + row * HIDDEN + base + cols, q2.to(tl.float8e4nv), cache_modifier=".wt")
 
 
 @triton.jit
