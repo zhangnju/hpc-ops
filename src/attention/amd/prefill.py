@@ -228,8 +228,15 @@ def _attn_kvcache_prefill_kernel(
     BM: tl.constexpr,
     BN: tl.constexpr,
     NBH: tl.constexpr,
+    UNIFORM_PAGE: tl.constexpr = False,
 ):
-    """Prefill of the last q_len tokens of each request against its paged KV cache."""
+    """Prefill of the last q_len tokens of each request against its paged KV cache.
+
+    UNIFORM_PAGE: set when BN divides BS, so one KV step never crosses a page boundary and the
+    whole step shares one page: the block table is then read once as a scalar instead of as a
+    vector of BN identical entries (see the block-sparse fp8 kernel's _fp8_step for the same
+    trick).
+    """
     tile, bh = _tile_coords(TILES_M, NBH)
     batch = bh // HQ
     head = bh % HQ
@@ -258,11 +265,16 @@ def _attn_kvcache_prefill_kernel(
     full_end = (tl.minimum(hi, kv_len - q_len + tile * BM + 1) // BN) * BN
     for n0 in range(0, full_end, BN):
         offs_n = n0 + tl.arange(0, BN)
-        pages = tl.load(block_row + offs_n // BS).to(tl.int64)
+        if UNIFORM_PAGE:
+            page = tl.load(block_row + n0 // BS).to(tl.int64)
+            pages_k, pages_v = page, page
+        else:
+            pages = tl.load(block_row + offs_n // BS).to(tl.int64)
+            pages_k, pages_v = pages[None, :], pages[:, None]
         slot = (offs_n % BS).to(tl.int64)
         k_t = tl.load(
             KC
-            + pages[None, :] * stride_kb
+            + pages_k * stride_kb
             + slot[None, :] * stride_ks
             + kv_head * stride_kh
             + offs_dq[:, None]
@@ -274,7 +286,7 @@ def _attn_kvcache_prefill_kernel(
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(
             VC
-            + pages[:, None] * stride_vb
+            + pages_v * stride_vb
             + slot[:, None] * stride_vs
             + kv_head * stride_vh
             + offs_dv[None, :]
@@ -284,11 +296,16 @@ def _attn_kvcache_prefill_kernel(
     for n0 in range(full_end, hi, BN):
         offs_n = n0 + tl.arange(0, BN)
         in_range = offs_n < kv_len
-        pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
+        if UNIFORM_PAGE:
+            page = tl.load(block_row + n0 // BS, mask=n0 < kv_len, other=0).to(tl.int64)
+            pages_k, pages_v = page, page
+        else:
+            pages = tl.load(block_row + offs_n // BS, mask=in_range, other=0).to(tl.int64)
+            pages_k, pages_v = pages[None, :], pages[:, None]
         slot = (offs_n % BS).to(tl.int64)
         k_t = tl.load(
             KC
-            + pages[None, :] * stride_kb
+            + pages_k * stride_kb
             + slot[None, :] * stride_ks
             + kv_head * stride_kh
             + offs_dq[:, None],
@@ -306,7 +323,7 @@ def _attn_kvcache_prefill_kernel(
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(
             VC
-            + pages[:, None] * stride_vb
+            + pages_v * stride_vb
             + slot[:, None] * stride_vs
             + kv_head * stride_vh
             + offs_dv[None, :],
@@ -333,6 +350,7 @@ def attention_kvcache_prefill_async(
         return
     bm, bn, warps, stages, use_async, options = pick_dense_config(max_seqlens_q)
     tiles = triton.cdiv(max_seqlens_q, bm)
+    uniform_page = block_size % bn == 0
     with torch.cuda.device(q.device), async_copy() if use_async else contextlib.nullcontext():
         _attn_kvcache_prefill_kernel[(tiles * num_batch * hq,)](
             q,
@@ -359,6 +377,7 @@ def attention_kvcache_prefill_async(
             bm,
             bn,
             num_batch * hq,
+            uniform_page,
             num_warps=warps,
             num_stages=stages,
             **options,
