@@ -4,6 +4,35 @@ Benchmark drivers, idle-gated runner and report generator behind
 [`operators_perf_roofline.md`](operators_perf_roofline.md): the ROCm/Triton operators of HPC-Ops on
 an AMD Instinct MI355X (gfx950) against AITER and FlyDSL, with roofline numbers.
 
+## What the numbers are, and what they are not
+
+- **One number = one operator, one call.** An "operator" is a function registered as
+  `torch.ops.hpc.<name>` (for example `attention_prefill_bf16`: inputs Q, K, V, output the attention
+  result). The drivers time that single call on random synthetic inputs of a stated shape, on one
+  MI355X, as GPU device time (HIP graph replay). Names such as "prefill" or "decode" in the
+  drivers and in the report always mean "the attention operator used in that phase", not the phase.
+- **Not model-level numbers.** There is no end-to-end latency, throughput (tokens/s) or time to first
+  token. A real model calls the attention operator once per Transformer layer, and a full prefill
+  also contains the QKV projection, RoPE, output projection, MLP and more. "Operator X is 9% slower
+  than FlyDSL's" means that operator, over the listed shapes, not that a model phase is 9% slower.
+- **References.** AITER (AI Tensor Engine for ROCm, `ROCm/aiter`) is AMD's operator library
+  (Composable Kernel, assembly, Triton and HIP back ends); FlyDSL (`ROCm/FlyDSL`) is a Python DSL
+  with an MLIR compiler stack, and its repository ships ready-made attention, GEMM, MoE and norm
+  kernels. Both are re-measured in the same session, on the same GPU, with the same timing method
+  and shapes. They do not always offer an operator with the same interface, precision or
+  quantisation convention; the report marks every such pair (analogy / estimate / different
+  convention).
+- **Relative performance** (the figure in the report's tables) = reference time / hpc-ops time x 100,
+  higher is better. Example: hpc-ops 20 us, reference 30 us gives 150% ("50% faster"); hpc-ops 30 us,
+  reference 20 us gives 67% ("33% slower"). "n/N" is "hpc-ops is faster in n of the N measured
+  shapes". The geometric mean over shapes is used because the figures are ratios.
+- Terms (prefill, decode, mtp, paged KV cache, GQA, per-tensor / blockwise scales, MoE, MFMA, LDS,
+  roofline, ...) are defined in the glossary, appendix A of the report. Every table in the report has
+  a legend line; section 0 ("How to read the numbers") explains the notation: shapes such as
+  `B=1 S=1024` (batch 1, 1024 tokens per sequence), cells such as `154% [快 54%]` (快 = faster, 慢 =
+  slower), `n/N`, geometric mean, roofline. The report is in Chinese; the drivers and this file are
+  in English.
+
 ## Layout
 
 ```text
@@ -61,19 +90,30 @@ for p in 1 2 3; do python3 benchmark/amd/run_bench.py gemm_moe  --pass $p $ARGS;
 for p in 1 2 3; do python3 benchmark/amd/run_bench.py misc      --pass $p $ARGS; done
 ```
 
-- `attention`: prefill (hpc, hpc_kv, AITER, FlyDSL; bf16 and fp8), blocksparse fp8 prefill, decode
-  (hpc, AITER asm/hip, FlyDSL; bf16, fp8 per-tensor, fp8 per-token K). Pass 1 first runs the
+- `attention`: the attention operators of the prefill phase (whole prompt at once) and of the decode
+  phase (one or a few new tokens per request, reading a KV cache). Prefill: `hpc` = the
+  contiguous-K/V operator `attention_prefill_bf16`, `hpc_kv` = the paged-KV-cache operators
+  `attention_with_kvcache_prefill_bf16` / `_fp8`, against AITER and FlyDSL, bf16 and fp8; plus the
+  block-sparse operator `attention_with_kvcache_blocksparse_prefill_fp8`. Decode:
+  `attention_decode_bf16` and `attention_decode_fp8` (K per-tensor and K per-token scales) against
+  AITER (asm and HIP back ends) and FlyDSL. Pass 1 first runs the
   reference checks of every driver (float64 attention reference; `--no-verify` / `--verify` change
   that). Timing: prefill uses `graph_timing.graph_bench(rep=100 ms)` (a CUDA graph whose call count follows the device time, not an eager estimate), median of 10 replays;
   decode puts R rotating KV copies (>= 1.5 GB, R <= 64) into one HIP graph and reports the median of
   20 replays divided by R.
-- `gemm_moe`: dense blockwise GEMM (cold and warm weights), grouped GEMM, `gemm_bf16xfp32` /
-  `gated_mla_gemm`, `fuse_moe` (hpc, AITER, FlyDSL stages), MXFP8 MoE. Timing: `graph_us` (HIP graph
+- `gemm_moe`: `group_gemm_blockwise_fp8` with G=1, i.e. a plain dense fp8 GEMM with blockwise scales
+  (cold and warm weights); the grouped fp8 GEMMs `group_gemm_pertensor_fp8` /
+  `group_gemm_blockwise_fp8` (one group per MoE expert); `gemm_bf16xfp32` / `gated_mla_gemm`;
+  the fused MoE layer `fuse_moe` / `fuse_moe_blockwise` (hpc, AITER, FlyDSL stages); and
+  `fuse_moe_mxfp8`. Timing: `graph_us` (HIP graph
   GPU time per call, `gemm_moe/gt.py`); "cold" weights rotate copies over about 1 GiB. Each driver
   checks accuracy against a float64 reference and writes it as a `check` row (or an `rel_l2_f64`
   field).
-- `misc`: one driver per family (rmsnorm, act/quant, moe sorting/gather/reduce, topk, sampler, rope,
-  iHC, stem, reformat). Timing: 30 warm-ups, then the minimum of 5 graph measurements
+- `misc`: one driver per operator family: `fused_rmsnorm_with_scale`, the activation/quantisation
+  operators (`act_mul_and_quant` and friends), MoE routing helpers (`count_and_gather`, `reduce`),
+  `topk`, `fused_sampler`, `rope_norm_store_kv` / `rope_norm_store_kv_fp8` (RoPE plus the KV-cache
+  write), the iHC operators `fuse_ihc_*`, the STEM block-mask operators `stem_*`, and
+  `reformat_x_scale`. Timing: 30 warm-ups, then the minimum of 5 graph measurements
   (`misc/lib.py`); the drivers log `AGREE` lines comparing outputs with references.
 
 A single case can be rerun for a quick check, for example:
