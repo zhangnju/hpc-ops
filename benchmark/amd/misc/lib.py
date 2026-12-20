@@ -17,6 +17,7 @@ benchenv.hpc_module()  # puts the hpc build on sys.path; the g_*.py files then `
 
 import torch
 import triton.testing as tt
+from graph_timing import graph_bench
 
 OUT = os.path.abspath(
     _A.out_file or os.path.join(_A.out_dir or "bench_out/misc", "results_post.jsonl")
@@ -62,7 +63,7 @@ def t_graph(fn):
     for _ in range(30):
         fn()
     torch.cuda.synchronize()
-    v = [tt.do_bench_cudagraph(fn, rep=50) for _ in range(5)]
+    v = [graph_bench(fn, rep=50) for _ in range(5)]
     t_graph.last_spread = max(v) / min(v)
     return min(v) * 1e3
 

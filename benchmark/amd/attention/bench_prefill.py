@@ -152,7 +152,7 @@ for S, B in CASES:
                 rec.update(
                     us=ms * 1e3,
                     tflops=fl / (ms * 1e-3) / 1e12,
-                    timing="do_bench_cudagraph(rep=100ms,median of 10 replays)",
+                    timing="graph_bench(rep=100ms,median of 10 replays,n from device time)",
                 )
         except Exception as e:
             rec["error"] = repr(e)[:300]

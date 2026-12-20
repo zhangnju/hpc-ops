@@ -106,6 +106,6 @@ for S in (8192, 16384, 32768):
                 eff_tflops=fl / tb / 1e6,
                 roof_pct=100 * fl / tb / 1e6 / CEIL_FP8_TF,
                 speedup_vs_dense=td / tb,
-                timing="do_bench_cudagraph",
+                timing="graph_bench",
             ),
         )

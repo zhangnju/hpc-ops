@@ -64,7 +64,7 @@ for p in 1 2 3; do python3 benchmark/amd/run_bench.py misc      --pass $p $ARGS;
 - `attention`: prefill (hpc, hpc_kv, AITER, FlyDSL; bf16 and fp8), blocksparse fp8 prefill, decode
   (hpc, AITER asm/hip, FlyDSL; bf16, fp8 per-tensor, fp8 per-token K). Pass 1 first runs the
   reference checks of every driver (float64 attention reference; `--no-verify` / `--verify` change
-  that). Timing: prefill uses `triton.testing.do_bench_cudagraph(rep=100 ms)`, median of 10 replays;
+  that). Timing: prefill uses `graph_timing.graph_bench(rep=100 ms)` (a CUDA graph whose call count follows the device time, not an eager estimate), median of 10 replays;
   decode puts R rotating KV copies (>= 1.5 GB, R <= 64) into one HIP graph and reports the median of
   20 replays divided by R.
 - `gemm_moe`: dense blockwise GEMM (cold and warm weights), grouped GEMM, `gemm_bf16xfp32` /

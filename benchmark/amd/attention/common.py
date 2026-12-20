@@ -11,6 +11,7 @@ import benchenv
 benchenv.init()
 import torch
 import triton.testing as tt
+from graph_timing import graph_bench
 
 FP8 = torch.float8_e4m3fn
 CEIL_BF16_TF = 1840.0  # measured bf16 MFMA ceiling on this machine
@@ -23,8 +24,8 @@ def use_hpc():
 
 
 def bench_graph(fn, rep=100):
-    """GPU time (ms) per call of fn via triton.testing.do_bench_cudagraph (graph of n_repeat calls, median of 10 replays)."""
-    return tt.do_bench_cudagraph(fn, rep=rep, return_mode="median", n_retries=10)
+    """GPU time (ms) per call of fn: CUDA graph of n calls (n from the device time, see graph_timing.py), median of 10 replays."""
+    return graph_bench(fn, rep=rep, n_retries=10)
 
 
 def graph_time_rot(make_fn, kv_bytes, target_bytes=1.5e9, max_copies=64, reps=20):
