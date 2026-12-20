@@ -3137,7 +3137,7 @@ PRS = [  # (id, PR, title, fork branch, head, commits, in measured compiler, wha
     (
         "PR08",
         "2049",
-        "[BACKEND] AMD BlockPingpong: make 8-warp chained-dot async waits cover both warp groups' copies",
+        "**已合并**(2026-12-18,main 上的合并提交 `b733a5c0d`)[BACKEND] AMD BlockPingpong: make 8-warp chained-dot async waits cover both warp groups' copies",
         "pr8-amd-blockpingpong-8warp-async-wait",
         "05daa6e38",
         "1(测量编译器里为 `05a720a79`,patch-id 相同;提交时单独基于 `e9c0b247f`,与 PR01 无文件依赖)",
@@ -3192,7 +3192,7 @@ def static_repro(H_agree):
         "",
         "测量编译器 = 上游 `e9c0b247fe61a2e0b2b73692ee84d2c7c35dc72a`(2026-12-16 的 main)按顺序 cherry-pick PR01、PR03、PR08、PR09,本地分支 `repro-pr1-3-8-9`,头 `1beacc879`(12 个提交,无冲突),"
         "版本 `0.8.0+amd.git1beacc87`,`libtriton.so` md5 `c26f885e4a506aca6de1c4257d16ab71`,快照目录 `final_cmp/repro_pr1_3_8_9/compiler/triton`(测量时通过 `PYTHONPATH=…/compiler` 使用)。"
-        "**不包含** PR02、PR04、PR05、PR06(PR05 已提交 #2051,但没参与本次测量)。**#1984、#1985 已合并进 FlagTree main**(合并提交 `92ffd056d`、`2f003bd86`),所以以后可以直接用包含这两个合并提交的 main,再 cherry-pick #2049、#2057;下面的步骤仍然有效(`pull/N/head` 仍可取)。含这两个合并提交的最新 main 与测量编译器是否逐位相同没有验证。",
+        "**不包含** PR02、PR04、PR05、PR06(PR05 已提交 #2051,但没参与本次测量)。**#1984、#1985、#2049 已合并进 FlagTree main**(合并提交 `92ffd056d`、`2f003bd86`、`b733a5c0d`),所以以后可以直接用包含这两个合并提交的 main,再 cherry-pick #2057;下面的步骤仍然有效(`pull/N/head` 仍可取)。含这两个合并提交的最新 main 与测量编译器是否逐位相同没有验证。",
         "",
     ]
     out += (
@@ -3361,7 +3361,7 @@ EXEC_SUMMARY = [
     "### 给维护者:这段时间做了什么(项目记录,只想读结果的读者可跳过)",
     "",
     "- **hpc-ops(分支 `amd_impl`,`34544d5` 加最近 4 个提交):** 在 AMD 后端上对 attention(prefill、decode)、FP8 分组 GEMM 与稠密 blockwise GEMM、`fuse_moe`、topk、RoPE + KV 写入、iHC、激活与归一化做了性能优化,共 12 个性能提交加 1 个格式化提交(最近一轮 4 个:STEM、块稀疏 fp8 prefill、`gated_mla_gemm`、`gemm_bf16xfp32`;提交清单和每个提交拉动的算子见 §15.1);同时校验了正确性(完整测试 3133 通过 / 91 跳过)。",
-    "- **FlagTree 编译器:** 在 hpc-ops 的优化与测试中发现并定位了编译器问题,向 `flagos-ai/FlagTree` 提交了 5 个 PR:#1985(membar 写后读修复)、#1984(CDNA4 异步拷贝 padded LDS 布局,其中包含对 `attention_prefill_bf16` 在 S=2048 变慢的修复)、#2049(8 warp BlockPingpong 的 `async_wait` 修复)、#2051(BlockPingpong 正确性修复的上游移植)、[#2057](https://github.com/flagos-ai/FlagTree/pull/2057)(range analysis trip count 修复,PR09)。其中 #1984、#1985 已于 2026-12-17 合并进 FlagTree main(合并提交 `92ffd056d`、`2f003bd86`)。对 hpc-ops 的性能真正必需的只有 PR03,其余是正确性或稳定性修复(§15.2)。",
+    "- **FlagTree 编译器:** 在 hpc-ops 的优化与测试中发现并定位了编译器问题,向 `flagos-ai/FlagTree` 提交了 5 个 PR:#1985(membar 写后读修复)、#1984(CDNA4 异步拷贝 padded LDS 布局,其中包含对 `attention_prefill_bf16` 在 S=2048 变慢的修复)、#2049(8 warp BlockPingpong 的 `async_wait` 修复)、#2051(BlockPingpong 正确性修复的上游移植)、[#2057](https://github.com/flagos-ai/FlagTree/pull/2057)(range analysis trip count 修复,PR09)。其中 #1984、#1985、#2049 已合并进 FlagTree main(合并提交 `92ffd056d`、`2f003bd86`、`b733a5c0d`)。对 hpc-ops 的性能真正必需的只有 PR03,其余是正确性或稳定性修复(§15.2)。",
     "- **对比与复现:** 在同一台机器、同一会话里与 AITER、FlyDSL 对比,并用上游 `e9c0b247f` 加上述 PR 的编译器完整重跑了 attention、GEMM/MoE、其他算子三组 benchmark;§15 给出了 hpc-ops 提交、FlagTree PR 与逐步命令。",
     "",
 ]
